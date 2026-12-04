@@ -163,6 +163,34 @@ object NGram:
     }
 
 object Qwen4:
+  /** a state kept: each layer's cache (KV or linear), each PLE layer's and each indexer's */
+  final class Snapshot(val snaps: Vector[KvCache.Snap | LinearState.Snap], val ple: Map[Int, PleState.Snap],
+      val index: Map[Int, IndexState.Snap], owner: Scope | Null = null) extends Model.Snapshot:
+    def bytes: Long = snaps.map { case k: KvCache.Snap => k.bytes; case l: LinearState.Snap => l.bytes }.sum +
+      ple.values.map(_.bytes).sum + index.values.map(_.bytes).sum
+    def close(): Unit =
+      snaps.foreach { case k: KvCache.Snap => k.close(); case l: LinearState.Snap => l.close() }
+      ple.values.foreach(_.close())
+      index.values.foreach(_.close())
+      if owner != null then owner.nn.close()
+    def tensors(using Scope): Vector[(String, Arr)] =
+      snaps.zipWithIndex.flatMap {
+        case (k: KvCache.Snap, i) => k.tensors(i)
+        case (l: LinearState.Snap, i) => l.tensors(i)
+      } ++ ple.toVector.flatMap((i, p) => Option(p.window).map(w => s"$i.ple.window" -> w.nn)) ++
+        index.toVector.flatMap((i, x) => Option(x.raw).map(r => s"$i.idx.raw" -> r.nn) ++
+          Option(x.blocks).map(b => s"$i.idx.blocks" -> b.nn))
+    def meta: Map[String, String] =
+      snaps.zipWithIndex.collect { case (k: KvCache.Snap, i) => k.meta(i) }.flatten.toMap ++
+        ple.map((i, p) => s"$i.ple.tokens" -> p.tokens.mkString(",")) ++
+        index.map((i, x) => s"$i.idx.count" -> x.count.toString)
+  /** where a state was: the KV caches' offsets, the linear states' snapshots; the PLE's and indexers' snapshots */
+  final class Place(val at: Vector[Int | LinearState.Snap], val ple: Map[Int, PleState.Snap],
+      val index: Map[Int, IndexState.Snap]) extends Model.Checkpoint:
+    def close(): Unit =
+      at.foreach { case l: LinearState.Snap => l.close(); case _ => () }
+      ple.values.foreach(_.close())
+      index.values.foreach(_.close())
   /** a prompt is fed in chunks of this many tokens */
   val chunk = 512
   /** the time of each stage of a layer, summed (nanoseconds), with a wait after each: `profile` on */
@@ -175,29 +203,84 @@ object Qwen4:
 
 /** a PLE layer's state between steps: the last tokens of the history (the n-gram's context) and the short
  * convolution's window (its last inputs) */
-final class PleState(val history: Array[Int]):
+final class PleState(history: Array[Int]):
+  val scope = new Scope
   var tokens: Array[Int] = history
   var window: Arr | Null = null
+  def snapshot(): PleState.Snap =
+    val sc = new Scope
+    PleState.Snap(sc, tokens, if window == null then null else window.nn.retain(sc))
+  def restore(snap: PleState.Snap): Unit =
+    val w0 = window
+    tokens = snap.tokens
+    window = if snap.window == null then null else snap.window.nn.retain(scope)
+    if w0 != null then scope.release(w0.nn)
+  def close(): Unit = scope.close()
+
+object PleState:
+  final class Snap(private[llm] val scope: Scope, val tokens: Array[Int], private[llm] val window: Arr | Null):
+    def bytes: Long = if window == null then 0L else window.nn.shape.product * 2L
+    def close(): Unit = scope.close()
 
 /** a full-attention layer's INDEXER state: the raw index keys of every position [1, L, d], and the keys of the
  * complete blocks (mean of a block's raw keys, normed, rotated) [1, 1, B, d] — made when a context first needs them */
 final class IndexState:
+  val scope = new Scope
   var raw: Arr | Null = null
   var blocks: Arr | Null = null
   var count = 0
+  def snapshot(): IndexState.Snap =
+    val sc = new Scope
+    IndexState.Snap(sc, if raw == null then null else raw.nn.retain(sc), if blocks == null then null else blocks.nn.retain(sc),
+      count)
+  def restore(snap: IndexState.Snap): Unit =
+    val (r0, b0) = (raw, blocks)
+    raw = if snap.raw == null then null else snap.raw.nn.retain(scope)
+    blocks = if snap.blocks == null then null else snap.blocks.nn.retain(scope)
+    count = snap.count
+    if r0 != null then scope.release(r0.nn)
+    if b0 != null then scope.release(b0.nn)
+  def close(): Unit = scope.close()
+
+object IndexState:
+  final class Snap(private[llm] val scope: Scope, private[llm] val raw: Arr | Null, private[llm] val blocks: Arr | Null,
+      val count: Int):
+    def bytes: Long = (if raw == null then 0L else raw.nn.shape.product * 2L) + (if blocks == null then 0L else blocks.nn.shape.product * 2L)
+    def close(): Unit = scope.close()
 
 /** Qwen4's state: a layer's cache (linear state or KV) and each PLE and indexer layer's */
 final class Qwen4State(val caches: Vector[LinearState | KvCache], val ple: Map[Int, PleState],
-    val index: Map[Int, IndexState]):
-  def close(): Unit = caches.foreach { case c: KvCache => c.close(); case l: LinearState => l.close() }
+    val index: Map[Int, IndexState]) extends Model.State:
+  def close(): Unit =
+    caches.foreach { case c: KvCache => c.close(); case l: LinearState => l.close() }
+    ple.values.foreach(_.close())
+    index.values.foreach(_.close())
   def offset: Int = caches.collectFirst { case c: KvCache => c.offset }.getOrElse(0)
+  def snapshot(): Model.Snapshot = Qwen4.Snapshot(
+    caches.map { case c: KvCache => c.snapshot(); case l: LinearState => l.snapshot() },
+    ple.view.mapValues(_.snapshot()).toMap, index.view.mapValues(_.snapshot()).toMap)
+  // where it is now: the KV caches' offsets, the recurrent, PLE and indexer states as they are (held: arrays do not
+  // change). Nothing records each step's state, so a rewind is to the checkpoint itself: the caller feeds the kept again
+  def checkpoint(): Model.Checkpoint = Qwen4.Place(
+    caches.map { case c: KvCache => c.offset; case l: LinearState => l.snapshot() },
+    ple.view.mapValues(_.snapshot()).toMap, index.view.mapValues(_.snapshot()).toMap)
+  def rewind(c: Model.Checkpoint, keep: Int): Boolean =
+    val place = c.asInstanceOf[Qwen4.Place]
+    caches.zip(place.at).foreach {
+      case (k: KvCache, o: Int) => k.offset = o
+      case (l: LinearState, snap: LinearState.Snap) => l.rewind(snap)
+      case _ => sys.error("a checkpoint of another state")
+    }
+    ple.foreach((i, p) => p.restore(place.ple(i)))
+    index.foreach((i, x) => x.restore(place.index(i)))
+    keep == 0
 
 /** Qwen4-35B-A3B on MLX, in the pieces SPRINT.md checks one by one against mlx_vlm's qwen4_exp: the residual a
  * stream of `hcCount` copies mixed by hyper-connections, a layer = (attention or linear) then the experts, each
  * behind its own mixing; after the last layer a mixer, no final norm. What is not here yet: the full attention
  * (indexer), the PLE */
 final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Arr], own: Scope,
-    tableFiles: Map[String, SafeTensors.Located]):
+    tableFiles: Map[String, SafeTensors.Located]) extends Model:
   import config.*
   import Qwen4Names.P
   private def w(name: String): Arr = weights.getOrElse(name, sys.error(s"no weight $name"))
@@ -368,8 +451,8 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
       val pad = if st.window == null then zeros(Seq(1, keep, streamDim), dt) else st.window.nn
       val input = concatenate(Seq(pad, normed), 1)
       val window0 = st.window
-      st.window = contiguous(slice(input, Seq(0, n, 0), Seq(1, n + keep, streamDim))).eval().moveTo(own)
-      if window0 != null then own.release(window0.nn)
+      st.window = contiguous(slice(input, Seq(0, n, 0), Seq(1, n + keep, streamDim))).eval().moveTo(st.scope)
+      if window0 != null then st.scope.release(window0.nn)
       val c = silu(conv1d(input, conv, dilation = ngramSize, groups = streamDim))
       add(gated, c)
 
@@ -471,8 +554,8 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
         raw.dtype)
       val fresh = rope(reshape(headNorm(mean, l.indexKNorm), 1, 1, m, d), ropeDims, false, ropeTheta, ratio.toFloat, from)
       val blocks0 = idx.blocks
-      idx.blocks = (if blocks0 == null then fresh else concatenate(Seq(blocks0.nn, fresh), 2)).eval().moveTo(own)
-      if blocks0 != null then own.release(blocks0.nn)
+      idx.blocks = (if blocks0 == null then fresh else concatenate(Seq(blocks0.nn, fresh), 2)).eval().moveTo(idx.scope)
+      if blocks0 != null then idx.scope.release(blocks0.nn)
       idx.count = complete
     val query = rope(transpose(headNorm(slice(qk, Seq(0, 0, 0, 0), Seq(1, n, indexerHeads, d)), l.indexQNorm), 0, 2, 1, 3),
       ropeDims, false, ropeTheta, 1f, offset)
@@ -541,8 +624,8 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
       Seq(0, 0, indexerHeads, 0), Seq(1, n, indexerHeads + indexerKvHeads, indexerHeadDim)), 1, n, indexerHeadDim)
     stage("idx raw") {
       val raw0 = idx.raw
-      idx.raw = (if raw0 == null then rawNew else concatenate(Seq(raw0.nn, rawNew), 1)).eval().moveTo(own)
-      if raw0 != null then own.release(raw0.nn)
+      idx.raw = (if raw0 == null then rawNew else concatenate(Seq(raw0.nn, rawNew), 1)).eval().moveTo(idx.scope)
+      if raw0 != null then idx.scope.release(raw0.nn)
       idx.raw.nn
     }
     val qg = reshape(l.q(x), 1, n, heads, 2 * headDim)
@@ -590,9 +673,10 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
   /** the final mixer of the streams: [1, n, H] */
   def mixed(x: Arr)(using Scope): Arr = mixer(x)._1
 
-  /** the logits [1, vocab] after the last of `ids`, the state moved on by them — a long prompt in chunks of `chunk`
-   * tokens (the sparse selection's mask is chunk × context) */
-  def logits(ids: Array[Int], states: Qwen4State)(using s: Scope): Arr =
+  /** the logits [1, m, vocab] after the last token of `ids` (m = 1) or after each token of the last chunk (`all`),
+   * the state moved on by them — a long prompt in chunks of `chunk` tokens (the sparse selection's mask is chunk ×
+   * context) */
+  private def run(ids: Array[Int], states: Qwen4State, all: Boolean)(using s: Scope): Arr =
     val parts = ids.grouped(Qwen4.chunk).toVector
     var h: Arr | Null = null
     for part <- parts do
@@ -603,15 +687,50 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
         s.release(prev)
       if h != null then s.release(h.nn)
       h = x.eval()
-    val last = Scope(s) {
+    val out = Scope(s) {
       val m = mixed(h.nn)
       val n = m.dim(1)
-      lmHead(slice(m, Seq(0, n - 1, 0), Seq(1, n, hidden)))
+      lmHead(if all then m else slice(m, Seq(0, n - 1, 0), Seq(1, n, hidden)))
     }
     s.release(h.nn)
-    reshape(last, 1, vocab)
+    out
 
-  def close(): Unit = own.close()
+  /** the logits [1, vocab] after the last of `ids`, the state moved on by them */
+  def logits(ids: Array[Int], states: Qwen4State)(using s: Scope): Arr =
+    val out = run(ids, states, all = false)
+    reshape(out, 1, vocab)
+
+  // ---- the Model interface (okay-llm / okay-mlx): ids on the device, logits [1, 1, V]
+  def logits(ids: Arr, state: Model.State)(using Scope): Arr =
+    reshape(logits(ids.toInts, state.asInstanceOf[Qwen4State]), 1, 1, vocab)
+  def logitsAll(ids: Arr, state: Model.State)(using Scope): Arr =
+    require(ids.dim(1) <= Qwen4.chunk, "logitsAll: guesses, not a prompt")
+    run(ids.toInts, state.asInstanceOf[Qwen4State], all = true)
+  def restore(snapshot: Model.Snapshot): Qwen4State =
+    val st = newState()
+    val sn = snapshot.asInstanceOf[Qwen4.Snapshot]
+    st.caches.zip(sn.snaps).foreach {
+      case (c: KvCache, k: KvCache.Snap) => c.restore(k)
+      case (l: LinearState, k: LinearState.Snap) => l.restore(k)
+      case _ => sys.error("a snapshot of another model")
+    }
+    st.ple.foreach((i, p) => p.restore(sn.ple(i)))
+    st.index.foreach((i, x) => x.restore(sn.index(i)))
+    st
+  def snapshotOf(tensors: Map[String, Arr], meta: Map[String, String], owner: Scope): Model.Snapshot =
+    Qwen4.Snapshot(
+      blocks.map(l => if l.linear then LinearState.Snap(new Scope, tensors.get(s"${l.i}.conv").orNull,
+        tensors.get(s"${l.i}.state").orNull) else KvCache.snapOf(l.i, tensors, meta, kvHeads, headDim)),
+      ples.keys.map(i => i -> PleState.Snap(new Scope,
+        meta.get(s"$i.ple.tokens").filter(_.nonEmpty).map(_.split(',').map(_.toInt)).getOrElse(Array.empty[Int]),
+        tensors.get(s"$i.ple.window").orNull)).toMap,
+      blocks.filterNot(_.linear).map(l => l.i -> IndexState.Snap(new Scope, tensors.get(s"${l.i}.idx.raw").orNull,
+        tensors.get(s"${l.i}.idx.blocks").orNull, meta.get(s"${l.i}.idx.count").map(_.toInt).getOrElse(0))).toMap,
+      owner)
+
+  def close(): Unit =
+    own.close()
+    Mlx.clearCache()
 
 object Qwen4Load:
   /** the weights of the trunk, mapped: the n-gram tables, the vision tower and the MTP head left unread */

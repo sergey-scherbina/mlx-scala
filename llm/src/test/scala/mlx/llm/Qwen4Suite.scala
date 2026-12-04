@@ -247,3 +247,45 @@ class Qwen4Suite extends munit.FunSuite:
     println(f"  step ${(System.nanoTime() - t) / 1e6}%.0f ms; stages: " +
       Qwen4.spent.map((k, v) => f"$k ${v / 1e6}%.0f").mkString(", "))
   }
+
+  test("as a Model (what okay-mlx runs): Generate.greedy, a snapshot restored, a checkpoint rewound") {
+    need()
+    val m: Model = model
+    val prompt = QWEN4_PROMPT.toArray
+    val stops = Set(248046, 248044)
+    val full = Vector.newBuilder[Int]
+    Generate.greedy(m, prompt, 14, stops.contains)(full += _)
+    val tokens = full.result()
+    println(s"  Generate.greedy: $tokens")
+    // the session feeds the prompt another way than `logits` does: the rounding differs, and here the third word is
+    // mlx_vlm's ("×": "17 × 23 equals 391.") where the direct path took "multiplied by"
+    val text = Models.snapshot("mlx-community/Qwen4-35B-A3B-4bit-text")
+    assume(text.isDefined, "the -4bit-text repository's tokenizer")
+    val said = Chat.load(text.get).tokenizer.decode(tokens)
+    println(s"  said: $said")
+    assert(said.startsWith("17 ") && said.contains("391") && stops.contains(tokens.last), said)
+    given mlx.Scope = new mlx.Scope
+    // a snapshot after the prompt: continuing from it twice gives the same tokens
+    val st = m.newState()
+    m.logits(mlx.Mlx.ints(prompt, 1, prompt.length), st).eval()
+    val snap = st.snapshot()
+    def continueFrom(state: Model.State): Vector[Int] =
+      var next = 16
+      (0 until 6).toVector.map { _ =>
+        val out = next
+        next = mlx.Mlx.argmax(m.logits(mlx.Mlx.ints(Array(out), 1, 1), state), -1).toInts.head
+        out
+      }
+    val first = continueFrom(st)
+    val restored = m.restore(snap)
+    val second = continueFrom(restored)
+    println(s"  from the state: $first; from its snapshot: $second")
+    assertEquals(second, first)
+    // a checkpoint, three tokens fed, rewound: the same three give the same logits
+    val cp = restored.checkpoint()
+    val feed = mlx.Mlx.ints(Array(220, 17, 18), 1, 3)
+    val before = m.logitsAll(feed, restored).toFloats
+    assert(restored.rewind(cp, 0))
+    val again = m.logitsAll(feed, restored).toFloats
+    assertEquals(again.toVector, before.toVector)
+  }
