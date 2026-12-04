@@ -102,3 +102,9 @@ step; log findings below.
   and made Generate.greedy say mlx_vlm's "17 × 23 equals 391.". Whole Qwen4Suite: 13 tests green; 12k prompt: prefill 326 tok/s,
   decode 22 tok/s (shared machine). INSTALLED: ~/.okay-mlx/bin/okay-mlx = the native build with Qwen4 (the old one
   kept as okay-mlx.before-qwen4); a request naming mlx-community/Qwen4-35B-A3B-oQ4e-mtp switches to it (loads in ~20 s).
+- 2026-12-04: END TO END with Claude Code (`ANTHROPIC_BASE_URL=http://localhost:8090 claude -p ... --model
+  mlx-community/Qwen4-35B-A3B-oQ4e-mtp`, /tmp scratch dir): `ls` + Read of a file answered right; Edit renamed a function and
+  added a docstring in the file on disk. Standalone native `ask` at 9266 prompt tokens: prefill 408 tok/s, decode 37 tok/s;
+  through the shared gateway 226 tok/s (other clients of the gateway at the same time). A 512-token prefill chunk at 8k
+  context: 0.67 s (moe 202 ms, linear 144, attention 134, hypers ~120). Prefix cache: a repeated 9.3k prompt 1.3 s
+  (cached 9274); a changed middle of one user message is recomputed (cache points are the message marks).

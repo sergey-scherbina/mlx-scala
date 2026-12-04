@@ -328,3 +328,21 @@ class Qwen4Suite extends munit.FunSuite:
       val (mx, mean, scale) = distance(mlx.Mlx.astype(got, mlx.Dtype.Float32), ref(name))
       println(f"  $name%-13s max |Δ| $mx%.5f  mean |Δ| $mean%.6f  mean |ref| $scale%.5f  relative ${mean / scale}%.5f")
   }
+
+  test("where a prefill chunk's time goes (printed): a 512-token chunk at the end of 8192 tokens of the long prompt") {
+    need()
+    val f = java.nio.file.Path.of(sys.props("user.home"), "work", "my", "okay-desk-private", "qwen4", "long_ref.json")
+    assume(java.nio.file.Files.exists(f), "no long_ref.json")
+    val all = Json.fromText(java.nio.file.Files.readString(f))("ids").list.map(_.int).toArray
+    given mlx.Scope = new mlx.Scope
+    mlx.Mlx.setCacheLimit(1000000000L)
+    val state = model.newState()
+    model.logits(all.take(8192 - 512), state).eval()
+    Qwen4.spent.clear()
+    Qwen4.profile = true
+    val t = System.nanoTime()
+    model.logits(all.slice(8192 - 512, 8192), state).eval()
+    Qwen4.profile = false
+    println(f"  chunk of 512: ${(System.nanoTime() - t) / 1e6}%.0f ms = ${512 / ((System.nanoTime() - t) / 1e9)}%.0f tok/s; stages (ms): " +
+      Qwen4.spent.map((k, v) => f"$k ${v / 1e6}%.0f").mkString(", "))
+  }
