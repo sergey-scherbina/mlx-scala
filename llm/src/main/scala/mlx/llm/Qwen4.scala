@@ -18,7 +18,7 @@ final case class Qwen4Config(
     hcCount: Int, hcLowrank: Int,
     indexerHeads: Int, indexerKvHeads: Int, indexerHeadDim: Int, indexerBudget: Int, indexerCompress: Int,
     pleLayers: Vector[Int], pleDim: Int, pleConvKernel: Int, ngramSize: Int, headsPerNgram: Int,
-    ngramShards: Int, ngramVocabBase: Long, vocabDivisor: Int, eos: Vector[Int],
+    ngramShards: Int, ngramVocabBase: Long, vocabDivisor: Int, eos: Vector[Int], ngramEos: Int,
     groupSize: Int, bits: Int, quantized: Map[String, (Int, Int)]):
   def linear(i: Int): Boolean = layerTypes(i) == "linear_attention"
   /** the layers (0-based) that have a PLE: the config lists them 1-based */
@@ -50,7 +50,8 @@ object Qwen4Config:
       int("ple_embed_dim", t("hidden_size").int), int("ple_conv_kernel_size", 4), int("ngram_size", 3),
       int("heads_per_ngram", 8), int("split_ngram_parts", 128),
       t.field("ngram_vocab_size_base").map(_.double.toLong).getOrElse(10000000L),
-      int("make_ngram_vocab_size_divisible_by", 512), eos, q("group_size").int, q("bits").int, overrides)
+      int("make_ngram_vocab_size_divisible_by", 512), eos,
+      t.field("eos_token_id").map(v => scala.util.Try(v.list.head.int).getOrElse(v.int)).getOrElse(eos.head), q("group_size").int, q("bits").int, overrides)
 
 /** the tensors Qwen4 reads, by name: THE LIST the loader is checked against the checkpoint's index with */
 object Qwen4Names:
@@ -97,6 +98,70 @@ object Qwen4Names:
   def tables(c: Qwen4Config): Vector[String] =
     (0 until c.layers).filter(c.hasPle).flatMap(i => shards(c, i)).toVector
 
+/** THE N-GRAM TABLE'S ROWS: which rows of the table a token history asks for, on the host in exact 64-bit arithmetic
+ * (mlx_vlm's `Qwen4ExpNGramEmbedding`): the history's tokens shifted (not across an eos), mixed by multipliers
+ * (splitmix64 of a seed) with xor, reduced by each head's prime and moved by its offset */
+object NGram:
+  private val Gamma = 0x9E3779B97F4A7C15L
+  private def splitmix64(v0: Long): Long =
+    var v = v0 + Gamma
+    v = (v ^ (v >>> 30)) * 0xBF58476D1CE4E5B9L
+    v = (v ^ (v >>> 27)) * 0x94D049BB133111EBL
+    v ^ (v >>> 31)
+
+  def multipliers(unigramVocab: Int, ngramSize: Int, pleIndex: Int, seed: Int): Array[Long] =
+    val half = math.max(1L, (Long.MaxValue / math.max(unigramVocab, 1)) / 2)
+    val base = seed + 10007L * pleIndex
+    Array.tabulate(ngramSize)(i => 2 * java.lang.Long.remainderUnsigned(splitmix64(base + Gamma * (i + 1)), half) + 1)
+
+  private def isPrime(v: Long): Boolean =
+    if v < 2 then false
+    else if v % 2 == 0 then v == 2
+    else
+      var d = 3L
+      while d * d <= v do { if v % d == 0 then return false; d += 2 }
+      true
+
+  private def nthPrimeAfter(start: Long, count: Int): Long =
+    var prime = start
+    for _ <- 0 until count do
+      prime += 1
+      while !isPrime(prime) do prime += 1
+    prime
+
+  /** each head's table size (a prime) and its first row */
+  def heads(c: Qwen4Config, pleIndex: Int): (Array[Long], Array[Long]) =
+    val n = (c.ngramSize - 1) * c.headsPerNgram
+    val sizes = Array.tabulate(n)(h => nthPrimeAfter(c.ngramVocabBase - 1, pleIndex * n + h + 1))
+    (sizes, sizes.scanLeft(0L)(_ + _).take(n))
+
+  def rows(c: Qwen4Config, pleIndex: Int, previous: Array[Int], ids: Array[Int], eos: Int): Array[Array[Long]] =
+    val mult = multipliers(c.vocab, c.ngramSize, pleIndex, 1234)
+    val (sizes, offsets) = heads(c, pleIndex)
+    val history = previous ++ ids
+    val len = history.length
+    // the last eos at or before each position
+    val lastEos = Array.ofDim[Int](len)
+    var run = -1
+    for p <- 0 until len do { if history(p) == eos then run = p; lastEos(p) = run }
+    def shifted(shift: Int): Array[Long] = Array.tabulate(len) { p =>
+      if shift == 0 then history(p).toLong
+      else
+        val segmentStart = (if p == 0 then -1 else lastEos(p - 1)) + 1
+        val source = p - shift
+        if p - segmentStart >= shift && source >= 0 then history(source).toLong else eos.toLong
+    }
+    val sh = Array.tabulate(c.ngramSize)(shifted)
+    Array.tabulate(ids.length) { j =>
+      val p = len - ids.length + j
+      Array.tabulate((c.ngramSize - 1) * c.headsPerNgram) { h =>
+        val ngram = h / c.headsPerNgram + 2
+        var mixed = sh(0)(p) * mult(0)
+        for q <- 1 until ngram do mixed ^= sh(q)(p) * mult(q)
+        java.lang.Math.floorMod(mixed, sizes(h)) + offsets(h)
+      }
+    }
+
 object Qwen4:
   /** whether a checkpoint is Qwen4's: its model_type */
   def is(dir: Path): Boolean =
@@ -128,6 +193,11 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
     (astype(scalar(inv * inv), dt).eval(), astype(scalar(inv), dt).eval())
   })
   private val plusOne = scala.collection.mutable.HashMap.empty[String, Arr]
+  /** a per-stream norm's weight [hc, H], 1 + w */
+  private def groups(name: String): Arr =
+    given Scope = own
+    reshape(centred(name), hcCount, hidden).eval()
+
   /** a norm's weight as the model has it: the checkpoint's is centred, the scale is 1 + w (float32) */
   private def centred(name: String): Arr = plusOne.getOrElseUpdate(name, {
     given Scope = own
@@ -137,15 +207,19 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
   /** A HYPER-CONNECTION: the streams [1, n, hc·H] normed per stream (weights centred), a branch's input = the
    * streams' mean weighted by a gate computed from them (down, silu(·/hc), up, sigmoid), and — with `combine` —
    * the weights the branch's output goes back into the streams with (2·sigmoid(inject(normed)/hc)) */
+  /** x [1, n, hc·H] normed per stream (float32 inside), the weights `norm` [hc, H] already 1 + w */
+  private def groupNorm(x: Arr, norm: Arr)(using Scope): Arr =
+    val n = x.dim(1)
+    astype(multiply(rmsNorm(reshape(astype(x, Dtype.Float32), 1, n, hcCount, hidden), none, eps), norm), x.dtype)
+
   private final class Hyper(prefix: String, combine: Boolean):
-    private val norm = centred(s"$prefix.hc_norm.weight")
+    private val norm = groups(s"$prefix.hc_norm.weight")
     private val down = lin(s"$prefix.input_mix_weight_down")
     private val up = lin(s"$prefix.input_mix_weight_up")
     private val inject: QLinear | Null = if combine then lin(s"$prefix.block_inject_weight") else null
     def apply(x: Arr)(using Scope): (Arr, Arr | Null) =
       val n = x.dim(1)
-      val normed = astype(multiply(rmsNorm(reshape(astype(x, Dtype.Float32), 1, n, hcCount, hidden), none, eps),
-        reshape(norm, hcCount, hidden)), x.dtype)
+      val normed = reshape(groupNorm(x, norm), 1, n, hcCount, hidden)
       val flat = reshape(normed, 1, n, streamDim)
       val four = astype(scalar(hcCount.toFloat), x.dtype)
       val mix = sigmoid(up(silu(divide(down(flat), four))))
@@ -187,6 +261,63 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
       val (gs, bt) = quantized.getOrElse(pre, (groupSize, bits))
       (w(s"$pre.weight"), w(s"$pre.scales"), w(s"$pre.biases"), gs, bt)
     val experts: (Q, Q, Q) = (q("gate_proj"), q("up_proj"), q("down_proj"))
+
+  /** A LAYER'S PLE: a per-token embedding from the n-gram table, gated into the streams by their similarity to it
+   * (key · query / √H, signed square root, sigmoid), then a short dilated convolution over the gated values */
+  private final class Ple(i: Int, val index: Int):
+    private val p = s"${P}layers.$i.ple"
+    private val keyProj = lin(s"$p.key_proj")
+    private val valueProj = lin(s"$p.value_proj")
+    private val normKey = groups(s"$p.norm_key.weight")
+    private val normQuery = groups(s"$p.norm_query.weight")
+    private val normConv = groups(s"$p.norm_conv.weight")
+    private val conv = w(s"$p.conv1d.weight")
+    private val rowWidth = pleDim / ((ngramSize - 1) * headsPerNgram)
+    private val shardRows =
+      val total = NGram.heads(config, index)._1.sum
+      (total + vocabDivisor - 1) / vocabDivisor * vocabDivisor / ngramShards
+    private val tables: Vector[(Arr, Arr, Arr)] = Vector.tabulate(ngramShards) { s =>
+      val t = s"$p.ple_embedding.ngram_embedding.shards.$s"
+      (w(s"$t.weight"), w(s"$t.scales"), w(s"$t.biases"))
+    }
+    private val (tg, tb) = quantized(s"$p.ple_embedding.ngram_embedding.shards.0")
+
+    /** the rows [m] of the table, dequantized [m, rowWidth] — each shard's rows read from its mapped file */
+    private def lookup(rows: Array[Long])(using Scope): Arr =
+      val byShard = rows.indices.groupBy(j => (rows(j) / shardRows).toInt).toVector.sortBy(_._1)
+      val order = byShard.flatMap(_._2).toArray
+      val parts = byShard.map { (s, js) =>
+        val at = ints(js.map(j => (rows(j) % shardRows).toInt).toArray, js.length)
+        val (wt, sc, bi) = tables(s)
+        dequantize(take(wt, at, 0), take(sc, at, 0), take(bi, at, 0), tg, tb)
+      }
+      val sortedRows = if parts.length == 1 then parts.head else concatenate(parts, 0)
+      val back = Array.ofDim[Int](order.length)
+      for (j, k) <- order.zipWithIndex do back(j) = k
+      take(sortedRows, ints(back, back.length), 0)
+
+    def apply(x: Arr, ids: Array[Int], previous: Array[Int])(using Scope): Arr =
+      val n = x.dim(1)
+      val dt = x.dtype
+      val picked = NGram.rows(config, index, previous, ids, ngramEos)
+      val emb = reshape(lookup(picked.flatten), 1, n, pleDim)
+      val keys = groupNorm(keyProj(emb), normKey)
+      val values = valueProj(emb)
+      val queries = groupNorm(x, normQuery)
+      val dot = divide(sum(multiply(reshape(keys, 1, n, hcCount, hidden), reshape(queries, 1, n, hcCount, hidden)), -1,
+        keepdims = true), astype(scalar(math.sqrt(hidden).toFloat), dt))
+      val floor = astype(scalar(1e-6f), dt)
+      val zero = multiply(dot, astype(scalar(0f), dt))
+      val gate = where(greater(dot, zero), sqrt(maximum(dot, floor)),
+        where(greater(zero, dot), negative(sqrt(maximum(negative(dot), floor))), zero))
+      val gated = reshape(multiply(sigmoid(gate), expandDims(values, -2)), 1, n, streamDim)
+      val normed = reshape(groupNorm(gated, normConv), 1, n, streamDim)
+      val pad = zeros(Seq(1, (pleConvKernel - 1) * ngramSize, streamDim), dt)
+      val c = silu(conv1d(concatenate(Seq(pad, normed), 1), conv, dilation = ngramSize, groups = streamDim))
+      add(gated, c)
+
+  private val ples: Map[Int, Ple] = (0 until layers).filter(config.hasPle)
+    .map(i => i -> Ple(i, pleLayers.indexOf(i + 1))).toMap
 
   private val blocks = Vector.tabulate(layers)(Layer(_))
   private val mixer = Hyper(s"${P}hyper_connection_mixer", false)
@@ -256,9 +387,10 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
     concatenate(Seq.fill(hcCount)(e), -1)
 
   /** the layer i's output on the streams (linear layers only so far), its state moved on */
-  def layer(i: Int, x: Arr, st: LinearState)(using Scope): Arr =
+  def layer(i: Int, x0: Arr, st: LinearState, ids: Array[Int])(using Scope): Arr =
     val l = blocks(i)
     require(l.linear, s"layer $i: full attention is not ported yet")
+    val x = ples.get(i).fold(x0)(p => add(x0, p(x0, ids, Array.fill(ngramSize - 1)(ngramEos))))
     val (mixed, gate) = l.attnHyper(x)
     val a = back(x, linearAttention(l, mixed, st), gate.nn)
     val (mixed2, gate2) = l.mlpHyper(a)
@@ -275,7 +407,9 @@ object Qwen4Load:
     given Scope = own
     val want = Qwen4Names.trunk(config).toSet
     val all = SafeTensors.shards(dir).flatMap(SafeTensors.load(_, mapped, SafeTensors.alignInPlace)).toMap
-    val (trunk, rest) = all.partition((k, _) => want(k))
+    val tables = Qwen4Names.tables(config).toSet
+    val (trunk, rest) = all.partition((k, _) => want(k) || tables(k))
     rest.values.foreach(own.release)
-    evalAll(trunk.values.toSeq)
+    // the tables stay mapped, unread: their rows are read as a prompt asks
+    evalAll(trunk.filter((k, _) => !tables(k)).values.toSeq)
     Qwen4(config, trunk, own)

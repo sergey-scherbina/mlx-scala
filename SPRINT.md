@@ -28,7 +28,7 @@ have a QSA indexer (`indexer_*`: budget 2048, compress 4); PLE on the layers `pl
 6. [x] MoE block (256 experts, shared expert + gate): reuse Qwen35's; compare after layer 0 (MLP part).
 7. [ ] QSA attention + indexer (full-attention layers 3, 7, ...): by ops first (mask from the indexer's selection),
        a Metal kernel only if too slow; compare after layer 3.
-8. [ ] PLE + n-gram embedding: row reader over safetensors byte ranges (as ple_storage.py), hashing
+8. [x] PLE + n-gram embedding (DONE: NGram hashing on the host, rows read from the mapped shards; layers 1, 2 = 0.9 %, 1.3 %): row reader over safetensors byte ranges (as ple_storage.py), hashing
        (splitmix64, layer_multipliers, heads offsets), the short conv; compare after layer 2.
 9. [ ] Whole model: logits at the last prompt position vs `ref_logits_ple.json` (top-8 within bf16 tolerance),
        greedy answer `17 × 23 equals 391.`; decode with caches (KvCache for QSA, linear states) 
@@ -55,3 +55,7 @@ step; log findings below.
   (bf16 noise) on the 37-token prompt. Run the suite with MLX_SCALA_ALIGN=in-place: the oQ4e shards sit unaligned and
   the default makes a 5 GB aligned COPY of each (26 GB!); in place rewrites the HF files once, no copy.
   Next: PLE (layer 1) → compare layers 1, 2; then the full attention + indexer (layer 3).
+- 2026-12-04: step 8 done. The n-gram eos is text_config's `eos_token_id` (248044), NOT the root's list head (248046):
+  with 248046 layer 1 was 2.75 % off, with 248044 0.9 %. Layers 0..2 vs mlx_vlm: 0.69 %, 0.90 %, 1.28 % mean relative.
+  Left: the full attention + QSA indexer (layer 3, 7, ...), then the whole 40 layers + lm_head vs ref logits, decode
+  states (PLE window + token history, linear states, KV + indexer cache), okay-mlx, MTP.

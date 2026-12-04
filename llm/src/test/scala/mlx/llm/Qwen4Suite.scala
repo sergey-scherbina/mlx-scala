@@ -84,7 +84,9 @@ class Qwen4Suite extends munit.FunSuite:
     val ids = mlx.Mlx.ints(QWEN4_PROMPT.toArray, 1, QWEN4_PROMPT.length)
     val x = model.embedStreams(ids)
     check("embed", mlx.Mlx.slice(x, Seq(0, 0, 0), Seq(1, 37, 2048)), ref("embed"), 1e-3)
-    val st = LinearState()
-    val h = model.layer(0, x, st)
-    check("layer 0", mlx.Mlx.astype(h, mlx.Dtype.Float32), ref("layer0"), 0.02)
+    val ids0 = QWEN4_PROMPT.toArray
+    var h = x
+    for i <- 0 to 2 do
+      h = model.layer(i, h, LinearState(), ids0)
+      check(s"layer $i", mlx.Mlx.astype(h, mlx.Dtype.Float32), ref(s"layer$i"), 0.02)
   }
