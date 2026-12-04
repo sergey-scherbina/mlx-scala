@@ -17,15 +17,15 @@ have a QSA indexer (`indexer_*`: budget 2048, compress 4); PLE on the layers `pl
 `ngram_embedding.weight_scale` is 1.0 (drop); mixed bits per tensor (config `quantization`); MTP head `mtp.*`.
 
 ## Steps (each: its own test against the reference, then commit + push)
-1. [~] Config + weights (config + names DONE, Qwen4Suite: names equal the checkpoint's both ways; loader next): parse `qwen4_moe` config (text_config), per-tensor bits/group from `quantization`,
+1. [x] Config + weights (`Qwen4Load`: the trunk mapped, tables/vision/MTP unread; 20 GB resident): parse `qwen4_moe` config (text_config), per-tensor bits/group from `quantization`,
        load the resident shards (skip PLE shards); a loader test that names every tensor used.
 2. [x] Tokenizer + chat (DONE: the 37 reference ids exactly; ChatTemplate learned `{% generation %}`, `sort`, comments with quotes): `tokenizer.json`/`chat_template.jinja` of the -4bit-text repo for oQ4e (same vocab? check
        ids: prompt = 37 tokens as in ref_logits.json); our `Tokenizer`/`ChatTemplate` give the same ids.
 3. [x] Dump per-layer reference activations (python, mlx_vlm): embeddings, after layer 0 / 3 / 39, final logits,
        into the qwen4 dir — the points the port is compared at.
-4. [ ] Gated residual (hyper-connections): mixer + `attn_`/`mlp_` mix, inject, combine — compare after layer 0.
-5. [ ] Linear attention (Gated DeltaNet) with Qwen4's qk-norm/gates: reuse Qwen35's; compare after layers 0..2.
-6. [ ] MoE block (256 experts, shared expert + gate): reuse Qwen35's; compare after layer 0 (MLP part).
+4. [x] Gated residual (hyper-connections): mixer + `attn_`/`mlp_` mix, inject, combine — compare after layer 0.
+5. [x] Linear attention (Gated DeltaNet) with Qwen4's qk-norm/gates: reuse Qwen35's; compare after layers 0..2.
+6. [x] MoE block (256 experts, shared expert + gate): reuse Qwen35's; compare after layer 0 (MLP part).
 7. [ ] QSA attention + indexer (full-attention layers 3, 7, ...): by ops first (mask from the indexer's selection),
        a Metal kernel only if too slow; compare after layer 3.
 8. [ ] PLE + n-gram embedding: row reader over safetensors byte ranges (as ple_storage.py), hashing
@@ -51,3 +51,7 @@ step; log findings below.
   chat_template.jinja give the reference's 37 ids. To SERVE oQ4e (it ships only tiktoken.model + Python): copy
   tokenizer.json, chat_template.jinja (+ vocab.json, merges.txt) from -4bit-text into its snapshot directory.
   Qwen4's template has a default system turn (ids start 248045 8678 198 ...), thinking off adds `<think></think>`.
+- 2026-12-04: steps 4–6 done (`Qwen4`: Hyper, linearAttention, moe): embed exact, layer 0 mean |Δ|/mean |ref| = 0.69 %
+  (bf16 noise) on the 37-token prompt. Run the suite with MLX_SCALA_ALIGN=in-place: the oQ4e shards sit unaligned and
+  the default makes a 5 GB aligned COPY of each (26 GB!); in place rewrites the HF files once, no copy.
+  Next: PLE (layer 1) → compare layers 1, 2; then the full attention + indexer (layer 3).

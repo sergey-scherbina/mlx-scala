@@ -7,6 +7,7 @@ import java.nio.file.Files
 /** Qwen4-35B-A3B (mlx-community oQ4e-mtp), when it is in the HuggingFace cache: the config read, the loader's tensor
  * names equal to the checkpoint's (both ways: none missing, none left over but the vision tower's and the MTP's) */
 class Qwen4Suite extends munit.FunSuite:
+  override val munitTimeout = scala.concurrent.duration.Duration(20, "min")
   private val QWEN4_PROMPT = Vector(248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 974, 13, 248046, 198, 248045,
     846, 198, 3710, 369, 220, 16, 22, 9, 17, 18, 30, 21134, 303, 799, 11316, 13, 248046, 198, 248045, 74455, 198,
     248068, 248069)
@@ -52,4 +53,38 @@ class Qwen4Suite extends munit.FunSuite:
     val chat = Chat.load(text.get)
     val ids = chat.ask("What is 17*23? Answer in one sentence.", Map("enable_thinking" -> false)).toVector
     assertEquals(ids, QWEN4_PROMPT)
+  }
+
+  // ---- against mlx_vlm's activations (okay-desk-private/qwen4/layers.safetensors, dump.py): the prompt's streams
+  private val testScope = new mlx.Scope
+  private lazy val reference: Option[Map[String, mlx.Arr]] =
+    given mlx.Scope = testScope
+    val f = java.nio.file.Path.of(sys.props("user.home"), "work", "my", "okay-desk-private", "qwen4", "layers.safetensors")
+    if java.nio.file.Files.exists(f) then Some(mlx.Mlx.loadSafetensors(f.toString)) else None
+  private lazy val model: Qwen4 = Qwen4Load(dir.get)
+
+  /** (largest |a − b|, mean |a − b|, mean |b|) */
+  private def distance(a: mlx.Arr, b: mlx.Arr): (Float, Float, Float) =
+    val x = a.toFloats
+    val y = b.toFloats
+    assertEquals(x.length, y.length, "sizes")
+    val d = x.zip(y).map((p, q) => math.abs(p - q))
+    (d.max, d.sum / d.length, y.map(math.abs).sum / y.length)
+
+  private def check(name: String, got: mlx.Arr, ref: mlx.Arr, relMean: Double): Unit =
+    val (mx, mean, scale) = distance(got, ref)
+    println(f"  $name%-8s max |Δ| $mx%.4f  mean |Δ| $mean%.5f  mean |ref| $scale%.4f  relative ${mean / scale}%.5f")
+    assert(mean / scale < relMean, s"$name: mean |Δ| / mean |ref| = ${mean / scale}")
+
+  test("the streams and layer 0 (linear attention + experts) equal mlx_vlm's") {
+    need()
+    assume(reference.isDefined, "no okay-desk-private/qwen4/layers.safetensors")
+    val ref = reference.get
+    given mlx.Scope = new mlx.Scope
+    val ids = mlx.Mlx.ints(QWEN4_PROMPT.toArray, 1, QWEN4_PROMPT.length)
+    val x = model.embedStreams(ids)
+    check("embed", mlx.Mlx.slice(x, Seq(0, 0, 0), Seq(1, 37, 2048)), ref("embed"), 1e-3)
+    val st = LinearState()
+    val h = model.layer(0, x, st)
+    check("layer 0", mlx.Mlx.astype(h, mlx.Dtype.Float32), ref("layer0"), 0.02)
   }

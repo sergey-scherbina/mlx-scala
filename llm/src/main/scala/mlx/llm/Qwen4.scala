@@ -3,6 +3,8 @@ package mlx.llm
 import okay.effects.json.Json
 
 import java.nio.file.{Files, Path}
+import mlx.*
+import mlx.Mlx.*
 
 /** Qwen4-35B-A3B's shape (config.json's text_config, model_type qwen4_moe): as Qwen3.5's — linear (Gated DeltaNet)
  * layers and full attention every `interval`-th — a residual of `hcCount` streams mixed by hyper-connections, the
@@ -100,3 +102,180 @@ object Qwen4:
   def is(dir: Path): Boolean =
     val f = dir.resolve("config.json")
     Files.exists(f) && Json.fromText(Files.readString(f)).field("model_type").exists(_.string == "qwen4_moe")
+
+/** Qwen4-35B-A3B on MLX, in the pieces SPRINT.md checks one by one against mlx_vlm's qwen4_exp: the residual a
+ * stream of `hcCount` copies mixed by hyper-connections, a layer = (attention or linear) then the experts, each
+ * behind its own mixing; after the last layer a mixer, no final norm. What is not here yet: the full attention
+ * (indexer), the PLE */
+final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Arr], own: Scope):
+  import config.*
+  import Qwen4Names.P
+  private def w(name: String): Arr = weights.getOrElse(name, sys.error(s"no weight $name"))
+  private def lin(prefix: String): QLinear =
+    val (gs, b) = quantized.getOrElse(prefix, (groupSize, bits))
+    QLinear(w(s"$prefix.weight"), w(s"$prefix.scales"), w(s"$prefix.biases"), gs, b)
+
+  private val embed = lin(s"${P}embed_tokens")
+  private val lmHead = lin("language_model.lm_head")
+  private val streamDim = hcCount * hidden
+  private val keyDim = linearKeyHeads * linearKeyDim
+  private val valueDim = linearValueHeads * linearValueDim
+  private val convDim = keyDim * 2 + valueDim
+  private val inv = (1.0 / math.sqrt(linearKeyDim)).toFloat
+  private val scaleCache = scala.collection.mutable.HashMap.empty[Dtype, (Arr, Arr)]
+  private def scales(dt: Dtype): (Arr, Arr) = scaleCache.getOrElseUpdate(dt, {
+    given Scope = own
+    (astype(scalar(inv * inv), dt).eval(), astype(scalar(inv), dt).eval())
+  })
+  private val plusOne = scala.collection.mutable.HashMap.empty[String, Arr]
+  /** a norm's weight as the model has it: the checkpoint's is centred, the scale is 1 + w (float32) */
+  private def centred(name: String): Arr = plusOne.getOrElseUpdate(name, {
+    given Scope = own
+    add(astype(w(name), Dtype.Float32), scalar(1f)).eval()
+  })
+
+  /** A HYPER-CONNECTION: the streams [1, n, hc·H] normed per stream (weights centred), a branch's input = the
+   * streams' mean weighted by a gate computed from them (down, silu(·/hc), up, sigmoid), and — with `combine` —
+   * the weights the branch's output goes back into the streams with (2·sigmoid(inject(normed)/hc)) */
+  private final class Hyper(prefix: String, combine: Boolean):
+    private val norm = centred(s"$prefix.hc_norm.weight")
+    private val down = lin(s"$prefix.input_mix_weight_down")
+    private val up = lin(s"$prefix.input_mix_weight_up")
+    private val inject: QLinear | Null = if combine then lin(s"$prefix.block_inject_weight") else null
+    def apply(x: Arr)(using Scope): (Arr, Arr | Null) =
+      val n = x.dim(1)
+      val normed = astype(multiply(rmsNorm(reshape(astype(x, Dtype.Float32), 1, n, hcCount, hidden), none, eps),
+        reshape(norm, hcCount, hidden)), x.dtype)
+      val flat = reshape(normed, 1, n, streamDim)
+      val four = astype(scalar(hcCount.toFloat), x.dtype)
+      val mix = sigmoid(up(silu(divide(down(flat), four))))
+      val mixed = multiply(sum(multiply(reshape(mix, 1, n, hcCount, hidden), normed), -2),
+        astype(scalar(1f / hcCount), x.dtype))
+      val gate = if inject == null then null
+        else multiply(sigmoid(divide(inject.nn(flat), four)), astype(scalar(2f), x.dtype))
+      (mixed, gate)
+
+  /** the branch's output [1, n, H] back into the streams [1, n, hc·H]: x + branch · gate, per stream */
+  private def back(x: Arr, branch: Arr, gate: Arr)(using Scope): Arr =
+    val n = x.dim(1)
+    add(x, reshape(multiply(expandDims(branch, -2), expandDims(gate, -1)), 1, n, streamDim))
+
+  private final class Layer(val i: Int):
+    private val p = s"${P}layers.$i"
+    val linear: Boolean = config.linear(i)
+    val attnHyper = Hyper(s"$p.attn_hyper_connection", true)
+    val mlpHyper = Hyper(s"$p.mlp_hyper_connection", true)
+    // linear attention
+    lazy val qkv: QLinear = lin(s"$p.linear_attn.in_proj_qkv")
+    lazy val z: QLinear = lin(s"$p.linear_attn.in_proj_z")
+    lazy val a: QLinear = lin(s"$p.linear_attn.in_proj_a")
+    lazy val b: QLinear = lin(s"$p.linear_attn.in_proj_b")
+    lazy val out: QLinear = lin(s"$p.linear_attn.out_proj")
+    lazy val conv: Arr = w(s"$p.linear_attn.conv1d.weight")
+    lazy val aLog: Arr = w(s"$p.linear_attn.A_log")
+    lazy val dtBias: Arr = w(s"$p.linear_attn.dt_bias")
+    lazy val gNorm: Arr = w(s"$p.linear_attn.norm.weight")
+    // the mixture of experts
+    val router: Arr = w(s"$p.mlp.gate.weight")
+    val sharedGate: QLinear = lin(s"$p.mlp.shared_expert.gate_proj")
+    val sharedUp: QLinear = lin(s"$p.mlp.shared_expert.up_proj")
+    val sharedDown: QLinear = lin(s"$p.mlp.shared_expert.down_proj")
+    val sharedRouter: QLinear = lin(s"$p.mlp.shared_expert_gate")
+    private type Q = (Arr, Arr, Arr, Int, Int)
+    private def q(n: String): Q =
+      val pre = s"$p.mlp.switch_mlp.$n"
+      val (gs, bt) = quantized.getOrElse(pre, (groupSize, bits))
+      (w(s"$pre.weight"), w(s"$pre.scales"), w(s"$pre.biases"), gs, bt)
+    val experts: (Q, Q, Q) = (q("gate_proj"), q("up_proj"), q("down_proj"))
+
+  private val blocks = Vector.tabulate(layers)(Layer(_))
+  private val mixer = Hyper(s"${P}hyper_connection_mixer", false)
+
+  /** the experts' mixture on x [1, n, H] */
+  private def moe(l: Layer, x: Arr)(using Scope): Arr =
+    val n = x.dim(1)
+    val gates = softmax(matmul(x, transpose(l.router, 1, 0)), -1)
+    val inds = slice(argpartition(gates, experts - expertsPerToken, -1), Seq(0, 0, experts - expertsPerToken),
+      Seq(1, n, experts))
+    val s0 = takeAlong(gates, inds, -1)
+    val scores = divide(s0, sum(s0, -1, keepdims = true))
+    def glu(v: Arr, idx: Arr, sorted: Boolean) =
+      def at(t: (Arr, Arr, Arr, Int, Int), u: Arr) = gatherQmm(u, t._1, t._2, t._3, idx, transpose = true, t._4, t._5, sorted)
+      at(l.experts._3, swiglu(at(l.experts._1, v), at(l.experts._2, v)))
+    val xe = expandDims(expandDims(x, -2), -2)
+    val k = expertsPerToken
+    val y =
+      if n * k < 64 then squeeze(glu(xe, inds, sorted = false), -2)
+      else
+        val flat = reshape(inds, n * k)
+        val order = argsort(flat, 0)
+        val inverse = argsort(order, 0)
+        val rows = take(reshape(xe, n, 1, x.dim(-1)), floorDivide(order, astype(int(k), order.dtype)), 0)
+        val sortedY = glu(rows, take(flat, order, 0), sorted = true)
+        squeeze(reshape(take(sortedY, inverse, 0), 1, n, k, 1, sortedY.dim(-1)), -2)
+    val mixed = sum(multiply(y, expandDims(astype(scores, y.dtype), -1)), -2)
+    val shared = l.sharedDown(swiglu(l.sharedGate(x), l.sharedUp(x)))
+    add(mixed, multiply(sigmoid(l.sharedRouter(x)), shared))
+
+  /** a linear layer on x [1, n, H], its state moved on: Gated DeltaNet as Qwen3.5's, its output gate a sigmoid and
+   * its norm weight plain */
+  private def linearAttention(l: Layer, x: Arr, st: LinearState)(using Scope): Arr =
+    val n = x.dim(1)
+    val dt = x.dtype
+    val qkv = l.qkv(x)
+    val z = reshape(l.z(x), 1, n, linearValueHeads, linearValueDim)
+    val beta = sigmoid(l.b(x))
+    val g = computeG(l.aLog, l.a(x), l.dtBias)
+    val past = if st.conv == null then zeros(Seq(1, convKernel - 1, convDim), dt) else st.conv.nn
+    val input = concatenate(Seq(past, qkv), 1)
+    val keep = contiguous(slice(input, Seq(0, n, 0), Seq(1, n + convKernel - 1, convDim)))
+    val conv = silu(conv1d(input, l.conv, groups = convDim))
+    def part(from: Int, to: Int, h: Int, d: Int) = reshape(slice(conv, Seq(0, 0, from), Seq(1, n, to)), 1, n, h, d)
+    val (invSq, invOne) = scales(dt)
+    def scaled(t: Arr, c: Arr) = multiply(rmsNorm(t, Mlx.none, 1e-6f * inv * inv), c)
+    val q = scaled(part(0, keyDim, linearKeyHeads, linearKeyDim), invSq)
+    val k = scaled(part(keyDim, 2 * keyDim, linearKeyHeads, linearKeyDim), invOne)
+    val v = part(2 * keyDim, convDim, linearValueHeads, linearValueDim)
+    val state = if st.state == null then zeros(Seq(1, linearValueHeads, linearValueDim, linearKeyDim), Dtype.Float32)
+      else st.state.nn
+    require(linearKeyDim == 128 && linearValueDim % 8 == 0, "the packed delta-rule kernel: Dk 128")
+    val stateShape = Seq(1, linearValueHeads, linearValueDim, linearKeyDim)
+    val outs = Qwen35.deltaRulePacked(Seq(q, k, v, g, beta, state, int(n)),
+      Seq(Seq(1, n, linearValueHeads, linearValueDim), stateShape), Seq(dt, Dtype.Float32),
+      (32, linearValueDim / 8, linearValueHeads), (32, 2, 1), Seq("InT" -> dt, "StT" -> Dtype.Float32,
+      "Dk" -> linearKeyDim, "Dv" -> linearValueDim, "Hk" -> linearKeyHeads, "Hv" -> linearValueHeads))
+    st.keep(keep, outs(1))
+    val y = outs(0)
+    // the gated norm, in float32: norm(y) · sigmoid(z)
+    val gated = astype(multiply(astype(rmsNorm(y, l.gNorm, eps), Dtype.Float32), sigmoid(astype(z, Dtype.Float32))), dt)
+    l.out(reshape(gated, 1, n, valueDim))
+
+  /** the streams [1, n, hc·H] of ids [1, n]: the embedding, tiled */
+  def embedStreams(ids: Arr)(using Scope): Arr =
+    val e = reshape(embed.rows(reshape(ids, ids.dim(1))), 1, ids.dim(1), hidden)
+    concatenate(Seq.fill(hcCount)(e), -1)
+
+  /** the layer i's output on the streams (linear layers only so far), its state moved on */
+  def layer(i: Int, x: Arr, st: LinearState)(using Scope): Arr =
+    val l = blocks(i)
+    require(l.linear, s"layer $i: full attention is not ported yet")
+    val (mixed, gate) = l.attnHyper(x)
+    val a = back(x, linearAttention(l, mixed, st), gate.nn)
+    val (mixed2, gate2) = l.mlpHyper(a)
+    back(a, moe(l, mixed2), gate2.nn)
+
+  def close(): Unit = own.close()
+
+object Qwen4Load:
+  /** the weights of the trunk, mapped: the n-gram tables, the vision tower and the MTP head left unread */
+  def apply(dir: Path, mapped: Boolean = true): Qwen4 =
+    Mlx.init()
+    val config = Qwen4Config(Json.fromText(Files.readString(dir.resolve("config.json"))))
+    val own = new Scope
+    given Scope = own
+    val want = Qwen4Names.trunk(config).toSet
+    val all = SafeTensors.shards(dir).flatMap(SafeTensors.load(_, mapped, SafeTensors.alignInPlace)).toMap
+    val (trunk, rest) = all.partition((k, _) => want(k))
+    rest.values.foreach(own.release)
+    evalAll(trunk.values.toSeq)
+    Qwen4(config, trunk, own)
