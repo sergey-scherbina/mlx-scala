@@ -32,7 +32,7 @@ have a QSA indexer (`indexer_*`: budget 2048, compress 4); PLE on the layers `pl
        (splitmix64, layer_multipliers, heads offsets), the short conv; compare after layer 2.
 9. [~] Whole model (DONE for ≤ 2048 tokens: greedy "17 multiplied by 23 equals 391.", mlx_vlm's "17 × 23 equals 391." — a near tie flips at token 3; logits drift 24 % mean, top 2 equal, the layers 0..39 drift 0.7 % → 12 %): logits at the last prompt position vs `ref_logits_ple.json` (top-8 within bf16 tolerance),
        greedy answer `17 × 23 equals 391.`; decode with caches (KvCache for QSA, linear states) 
-10. [~] okay-mlx (Qwen4 is a `Model` now: snapshot/restore, checkpoint/rewind, logitsAll, `Model.load` knows qwen4_moe; Generate.greedy gives mlx_vlm's "17 × 23 equals 391." — serving through okay-mlx next): `MlxBackend` picks Qwen4 by `model_type`; serve; Claude Code/opencode smoke test; measure tok/s.
+10. [x] okay-mlx (DONE on the JVM: `appJVM/run ask|serve` with MLX_MODEL=mlx-community/Qwen4-35B-A3B-oQ4e-mtp: "17 × 23 = 391." 31.6 tok/s, /v1/chat/completions: Scala code, a tool call parsed; the installed native binary NOT rebuilt). Qwen4 is a `Model` now: snapshot/restore, checkpoint/rewind, logitsAll, `Model.load` knows qwen4_moe; Generate.greedy gives mlx_vlm's "17 × 23 equals 391." — serving through okay-mlx next): `MlxBackend` picks Qwen4 by `model_type`; serve; Claude Code/opencode smoke test; measure tok/s.
 11. [ ] MTP head (`mtp.*`, in the checkpoint), drafts; PrefixCache snapshots with the hyper-connection streams.
 
 Resources: the 35 GB model + python reference must not run together with a big sbt run (36 GiB RAM); one JVM test at
@@ -87,3 +87,9 @@ step; log findings below.
 - 2026-12-04: Qwen4 implements `Model` (Qwen4State: KV + linear + PLE + indexer states; Snapshot with tensors/meta for
   PrefixStore; Place = a checkpoint, rewind is to the checkpoint itself (no per-step recording, `keep` refed)).
   Not done: hiddenStates/head/draft (MTP), stepMany batching (default row by row), LoRA.
+- 2026-12-04: okay-mlx serves Qwen4 (JVM): mlx-scala 0.1.0 `publishLocal` (mlxJVM, llmJVM; same version), the oQ4e snapshot
+  directory got tokenizer.json, chat_template.jinja, vocab.json, merges.txt from the -4bit-text repo (the oQ4e ships tiktoken
+  + Python only). `ask`: 13 tokens at 31.6 tok/s; `serve 8091`: a chat completion, a tool call (get_weather) right.
+  TO DEPLOY (not done: it replaces the running service's binary): `sbt mlxNative/publishLocal llmNative/publishLocal` here,
+  then okay-mlx `appNative` link + install over ~/.okay-mlx/bin/okay-mlx; set MLX_MODEL / the desktop app's model to
+  mlx-community/Qwen4-35B-A3B-oQ4e-mtp; stop other big models first (20 GB + a 36 GB machine).
