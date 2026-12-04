@@ -26,7 +26,7 @@ have a QSA indexer (`indexer_*`: budget 2048, compress 4); PLE on the layers `pl
 4. [x] Gated residual (hyper-connections): mixer + `attn_`/`mlp_` mix, inject, combine — compare after layer 0.
 5. [x] Linear attention (Gated DeltaNet) with Qwen4's qk-norm/gates: reuse Qwen35's; compare after layers 0..2.
 6. [x] MoE block (256 experts, shared expert + gate): reuse Qwen35's; compare after layer 0 (MLP part).
-7. [~] QSA attention (DONE up to the 2048-token budget, where the selection takes every block = plain causal attention; the sparse selection for longer contexts NOT yet) + indexer (full-attention layers 3, 7, ...): by ops first (mask from the indexer's selection),
+7. [x] QSA attention + indexer (DONE: causal to the 2048-token budget; past it the indexer's blocks, the top-512 and the tail as a MASK under `attentionMasked` — a dense masked sdpa, no Metal kernel yet) + indexer (full-attention layers 3, 7, ...): by ops first (mask from the indexer's selection),
        a Metal kernel only if too slow; compare after layer 3.
 8. [x] PLE + n-gram embedding (DONE: NGram hashing on the host, rows read from the mapped shards; layers 1, 2 = 0.9 %, 1.3 %): row reader over safetensors byte ranges (as ple_storage.py), hashing
        (splitmix64, layer_multipliers, heads offsets), the short conv; compare after layer 2.
@@ -71,3 +71,11 @@ step; log findings below.
   MoE is ~65 % of a step. The n-gram rows are read from the files by byte ranges (a mapped `take` read a whole 100 MB
   shard). RUN Qwen4 ONLY WITH THE GATEWAY STOPPED: `launchctl bootout gui/$(id -u)/io.github.okay-effects.okay-mlx`
   / `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/io.github.okay-effects.okay-mlx.plist`.
+- 2026-12-04: the sparse selection works: ~/work/my/okay-desk-private/qwen4/dump_long.py → long_ref.json (12341 tokens,
+  README+BACKLOG ×4). Ours: top-2 = reference's (25.375 / 24.125 vs 25.25 / 23.625), 11 of 12 answer tokens equal;
+  prefill 194 tok/s (mlx_vlm: 195), decode 4.4 tok/s at 12k context (slow: the mask built on the host a layer a step —
+  next: once a step, on the GPU, or gather the selected keys for n = 1). `okm_sdpa_mask` added to okm.c (+ both Okm
+  bindings, `Mlx.attentionMasked`; rebuild: clang line of native-lib/build.sh). The indexer's stored arrays use
+  `.moveTo(own)` + release (a stored array owned by a layer's scope was freed under us: SIGSEGV).
+  A manifest of mlx_vlm's external PLE view holds byte offsets: rebuild it (prepare_external_ple_model) after the
+  shards were realigned in place, else NaN.

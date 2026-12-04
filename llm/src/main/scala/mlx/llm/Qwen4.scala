@@ -163,6 +163,8 @@ object NGram:
     }
 
 object Qwen4:
+  /** a prompt is fed in chunks of this many tokens */
+  val chunk = 512
   /** the time of each stage of a layer, summed (nanoseconds), with a wait after each: `profile` on */
   @volatile var profile = false
   val spent = scala.collection.mutable.LinkedHashMap.empty[String, Long]
@@ -177,8 +179,16 @@ final class PleState(val history: Array[Int]):
   var tokens: Array[Int] = history
   var window: Arr | Null = null
 
-/** Qwen4's state: a layer's cache (linear state or KV) and each PLE layer's */
-final class Qwen4State(val caches: Vector[LinearState | KvCache], val ple: Map[Int, PleState]):
+/** a full-attention layer's INDEXER state: the raw index keys of every position [1, L, d], and the keys of the
+ * complete blocks (mean of a block's raw keys, normed, rotated) [1, 1, B, d] — made when a context first needs them */
+final class IndexState:
+  var raw: Arr | Null = null
+  var blocks: Arr | Null = null
+  var count = 0
+
+/** Qwen4's state: a layer's cache (linear state or KV) and each PLE and indexer layer's */
+final class Qwen4State(val caches: Vector[LinearState | KvCache], val ple: Map[Int, PleState],
+    val index: Map[Int, IndexState]):
   def close(): Unit = caches.foreach { case c: KvCache => c.close(); case l: LinearState => l.close() }
   def offset: Int = caches.collectFirst { case c: KvCache => c.offset }.getOrElse(0)
 
@@ -269,6 +279,9 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
     lazy val k: QLinear = lin(s"$p.self_attn.k_proj")
     lazy val v: QLinear = lin(s"$p.self_attn.v_proj")
     lazy val o: QLinear = lin(s"$p.self_attn.o_proj")
+    lazy val indexQk: QLinear = lin(s"$p.self_attn.indexer.index_qk_proj")
+    lazy val indexQNorm: Arr = centred(s"$p.self_attn.indexer.q_layernorm.weight")
+    lazy val indexKNorm: Arr = centred(s"$p.self_attn.indexer.k_layernorm.weight")
     lazy val qNorm: Arr = centred(s"$p.self_attn.q_norm.weight")
     lazy val kNorm: Arr = centred(s"$p.self_attn.k_norm.weight")
     // the mixture of experts
@@ -354,7 +367,9 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
       val keep = (pleConvKernel - 1) * ngramSize
       val pad = if st.window == null then zeros(Seq(1, keep, streamDim), dt) else st.window.nn
       val input = concatenate(Seq(pad, normed), 1)
-      st.window = Scope(own)(contiguous(slice(input, Seq(0, n, 0), Seq(1, n + keep, streamDim))).eval())
+      val window0 = st.window
+      st.window = contiguous(slice(input, Seq(0, n, 0), Seq(1, n + keep, streamDim))).eval().moveTo(own)
+      if window0 != null then own.release(window0.nn)
       val c = silu(conv1d(input, conv, dilation = ngramSize, groups = streamDim))
       add(gated, c)
 
@@ -426,13 +441,72 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
   /** a head's norm (centred weight, float32 inside) */
   private def headNorm(x: Arr, w1p: Arr)(using Scope): Arr = astype(rmsNorm(astype(x, Dtype.Float32), w1p, eps), x.dtype)
 
+  /** the sparse selection's MASK for the n queries at positions offset.. of a context of `len` keys [1, 1, n, len]:
+   * a query sees the whole causal past while its complete blocks (of `indexerCompress` tokens) number no more than
+   * the budget's `topk`; past that, only the `topk` blocks the indexer scores highest (relu(q·blockKey), summed over
+   * its heads) and the tokens of its incomplete last block. As mlx_vlm's `Qwen4ExpQSAIndexer` (`build_mask`) */
+  private def sparseMask(l: Layer, x: Arr, idx: IndexState, offset: Int)(using Scope): Arr =
+    val n = x.dim(1)
+    val len = offset + n
+    val ratio = indexerCompress
+    val topk = indexerBudget / ratio
+    val d = indexerHeadDim
+    val complete = len / ratio
+    val qk = reshape(l.indexQk(x), 1, n, indexerHeads + indexerKvHeads, d)
+    // the blocks not made yet: the mean of each block's raw keys, normed, rotated at the block's first position
+    if idx.count < complete then
+      val from = idx.count
+      val m = complete - from
+      val raw = slice(idx.raw.nn, Seq(0, from * ratio, 0), Seq(1, complete * ratio, d))
+      val mean = astype(multiply(sum(reshape(astype(raw, Dtype.Float32), 1, m, ratio, d), 2), scalar(1f / ratio)),
+        raw.dtype)
+      val fresh = rope(reshape(headNorm(mean, l.indexKNorm), 1, 1, m, d), ropeDims, false, ropeTheta, ratio.toFloat, from)
+      val blocks0 = idx.blocks
+      idx.blocks = (if blocks0 == null then fresh else concatenate(Seq(blocks0.nn, fresh), 2)).eval().moveTo(own)
+      if blocks0 != null then own.release(blocks0.nn)
+      idx.count = complete
+    val query = rope(transpose(headNorm(slice(qk, Seq(0, 0, 0, 0), Seq(1, n, indexerHeads, d)), l.indexQNorm), 0, 2, 1, 3),
+      ropeDims, false, ropeTheta, 1f, offset)
+    val keys = transpose(astype(idx.blocks.nn, Dtype.Float32), 0, 1, 3, 2) // [1, 1, d, B]
+    val scores0 = divide(sum(maximum(matmul(astype(query, Dtype.Float32), keys), scalar(0f)), 1),
+      scalar(math.sqrt(d).toFloat)) // [1, n, B]
+    // each query's complete blocks, and where its causal past ends — on the host
+    val ends = Array.tabulate(n)(j => offset + j + 1)
+    val completes = ends.map(_ / ratio)
+    val blockIdx = ints(Array.tabulate(complete)(identity), 1, 1, complete)
+    val visible = greater(ints(completes, 1, n, 1), blockIdx)
+    val scores = where(visible, scores0, scalar(Float.NegativeInfinity))
+    // the topk-th highest score per query: the blocks at or above it are the selected (ties: all taken)
+    val kth = complete - topk
+    val parted = argpartition(scores, kth, -1)
+    val threshold = takeAlong(scores, slice(parted, Seq(0, 0, kth), Seq(1, n, kth + 1)), -1)
+    val picked = astype(greater(scores, subtract(threshold, scalar(1e-6f))), Dtype.Float32) // [1, n, B]
+    val perToken = reshape(multiply(expandDims(picked, -1), floats(Array.fill(ratio)(1f), 1, 1, 1, ratio)), 1, n,
+      complete * ratio)
+    val selected = if len > complete * ratio then concatenate(Seq(perToken,
+      zeros(Seq(1, n, len - complete * ratio), Dtype.Float32)), -1) else perToken
+    val tokens = ints(Array.tabulate(len)(identity), 1, 1, len)
+    val causal = astype(greater(ints(ends, 1, n, 1), tokens), Dtype.Float32)
+    val inTail = multiply(subtract(scalar(1f), astype(greater(ints(completes.map(_ * ratio), 1, n, 1), tokens),
+      Dtype.Float32)), causal) // tokens at or past the complete blocks' end, before the query's end
+    val sparse = floats(completes.map(c => if c > topk then 1f else 0f), 1, n, 1)
+    val sparseAttend = astype(greater(add(selected, inTail), scalar(0.5f)), Dtype.Float32)
+    val attend = add(multiply(subtract(scalar(1f), sparse), causal), multiply(sparse, sparseAttend))
+    reshape(greater(attend, scalar(0.5f)), 1, 1, n, len)
+
   /** a full-attention layer on x [1, n, H]: queries with an output gate (the projection's second half), q and k normed
-   * per head, partial RoPE, causal attention over the cache. Up to the indexer's budget (2048 tokens) the sparse
-   * selection takes every block, so this IS Qwen4's attention; past it, the selection is not ported yet */
-  private def attention(l: Layer, x: Arr, cache: KvCache)(using Scope): Arr =
+   * per head, partial RoPE, attention over the cache — causal while the context's complete blocks are within the
+   * indexer's budget (2048 tokens), under the sparse selection's mask past it */
+  private def attention(l: Layer, x: Arr, cache: KvCache, idx: IndexState)(using Scope): Arr =
     val n = x.dim(1)
     val offset = cache.offset
-    require(offset + n <= indexerBudget, s"past ${indexerBudget} tokens the QSA selection is needed (not ported yet)")
+    val len = offset + n
+    // the indexer's raw key of every position, kept always: a long context's blocks are made from them
+    val rawNew = reshape(slice(reshape(l.indexQk(x), 1, n, indexerHeads + indexerKvHeads, indexerHeadDim),
+      Seq(0, 0, indexerHeads, 0), Seq(1, n, indexerHeads + indexerKvHeads, indexerHeadDim)), 1, n, indexerHeadDim)
+    val raw0 = idx.raw
+    idx.raw = (if raw0 == null then rawNew else concatenate(Seq(raw0.nn, rawNew), 1)).eval().moveTo(own)
+    if raw0 != null then own.release(raw0.nn)
     val qg = reshape(l.q(x), 1, n, heads, 2 * headDim)
     val q = slice(qg, Seq(0, 0, 0, 0), Seq(1, n, heads, headDim))
     val gate = reshape(slice(qg, Seq(0, 0, 0, headDim), Seq(1, n, heads, 2 * headDim)), 1, n, heads * headDim)
@@ -441,7 +515,10 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
       ropeTheta, 1f, offset)
     val vs = transpose(reshape(l.v(x), 1, n, kvHeads, headDim), 0, 2, 1, 3)
     val (keys, values) = cache.update(ks, vs)
-    val a = Mlx.attention(qs, keys, values, (1.0 / math.sqrt(headDim)).toFloat, causal = n > 1)
+    val scale = (1.0 / math.sqrt(headDim)).toFloat
+    val a =
+      if len / indexerCompress <= indexerBudget / indexerCompress then Mlx.attention(qs, keys, values, scale, causal = n > 1)
+      else Mlx.attentionMasked(qs, keys, values, scale, sparseMask(l, x, idx, offset))
     l.o(multiply(reshape(transpose(a, 0, 2, 1, 3), 1, n, heads * headDim), sigmoid(gate)))
 
   /** the streams [1, n, hc·H] of ids [1, n]: the embedding, tiled */
@@ -467,7 +544,7 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
     val (mixed, gate) = stage("attnHyper")(l.attnHyper(x))
     val branch = stage(if l.linear then "linear" else "attention")(state.caches(i) match
       case s: LinearState => linearAttention(l, mixed, s)
-      case c: KvCache => attention(l, mixed, c))
+      case c: KvCache => attention(l, mixed, c, state.index(i)))
     val a = stage("back1")(back(x, branch, gate.nn))
     val (mixed2, gate2) = stage("mlpHyper")(l.mlpHyper(a))
     val m = stage("moe")(moe(l, mixed2))
@@ -476,23 +553,31 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
   /** a fresh state: nothing fed yet (the PLE's history all eos) */
   def newState(): Qwen4State = Qwen4State(
     blocks.map(l => if l.linear then LinearState() else KvCache(kvHeads, headDim)),
-    ples.keys.map(i => i -> PleState(Array.fill(ngramSize - 1)(ngramEos))).toMap)
+    ples.keys.map(i => i -> PleState(Array.fill(ngramSize - 1)(ngramEos))).toMap,
+    blocks.filterNot(_.linear).map(l => l.i -> IndexState()).toMap)
 
   /** the final mixer of the streams: [1, n, H] */
   def mixed(x: Arr)(using Scope): Arr = mixer(x)._1
 
-  /** the logits [1, vocab] after the last of `ids`, the state moved on by them */
+  /** the logits [1, vocab] after the last of `ids`, the state moved on by them — a long prompt in chunks of `chunk`
+   * tokens (the sparse selection's mask is chunk × context) */
   def logits(ids: Array[Int], states: Qwen4State)(using s: Scope): Arr =
-    var h = Scope(s)(embedStreams(ints(ids, 1, ids.length)))
-    for i <- 0 until layers do
-      val x = h
-      h = Scope(s)(layer(i, x, states, ids))
-      s.release(x)
+    val parts = ids.grouped(Qwen4.chunk).toVector
+    var h: Arr | Null = null
+    for part <- parts do
+      var x = Scope(s)(embedStreams(ints(part, 1, part.length)))
+      for i <- 0 until layers do
+        val prev = x
+        x = Scope(s)(layer(i, prev, states, part))
+        s.release(prev)
+      if h != null then s.release(h.nn)
+      h = x.eval()
     val last = Scope(s) {
-      val m = mixed(h)
-      lmHead(slice(m, Seq(0, ids.length - 1, 0), Seq(1, ids.length, hidden)))
+      val m = mixed(h.nn)
+      val n = m.dim(1)
+      lmHead(slice(m, Seq(0, n - 1, 0), Seq(1, n, hidden)))
     }
-    s.release(h)
+    s.release(h.nn)
     reshape(last, 1, vocab)
 
   def close(): Unit = own.close()

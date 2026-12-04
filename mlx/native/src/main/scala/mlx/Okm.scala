@@ -85,6 +85,7 @@ private object C:
   def okm_rms_norm(x: Long, w: Long, eps: CFloat): Long = extern
   def okm_rope(x: Long, dims: CInt, traditional: CInt, base: CFloat, scale: CFloat, offset: CInt): Long = extern
   def okm_sdpa(q: Long, k: Long, v: Long, scale: CFloat, causal: CInt): Long = extern
+  def okm_sdpa_mask(q: Long, k: Long, v: Long, scale: CFloat, mask: Long): Long = extern
   def okm_load_open(path: CString): Long = extern
   def okm_buffer(shape: Ptr[CInt], ndim: CInt, dtype: CInt): Long = extern
   def okm_memory_pressure(): CInt = extern
@@ -204,6 +205,7 @@ private[mlx] object Okm:
     C.okm_rope(x, dims, if traditional then 1 else 0, base, scale, offset)
   def sdpa(q: Long, k: Long, v: Long, scale: Float, causal: Boolean): Long =
     C.okm_sdpa(q, k, v, scale, if causal then 1 else 0)
+  def sdpaMask(q: Long, k: Long, v: Long, scale: Float, mask: Long): Long = C.okm_sdpa_mask(q, k, v, scale, mask)
 
   def subtract(a: Long, b: Long): Long = C.okm_subtract(a, b)
   def silu(a: Long): Long = C.okm_silu(a)

@@ -174,3 +174,40 @@ class Qwen4Suite extends munit.FunSuite:
     Qwen4.profile = false
     println("  stages (ms, 40 layers): " + Qwen4.spent.map((k, v) => f"$k ${v / 1e6}%.0f").mkString(", "))
   }
+
+  test("a long prompt (12341 tokens, past the indexer's 2048 budget): mlx_vlm's first token and its answer's beginning") {
+    need()
+    val f = java.nio.file.Path.of(sys.props("user.home"), "work", "my", "okay-desk-private", "qwen4", "long_ref.json")
+    assume(java.nio.file.Files.exists(f), "no okay-desk-private/qwen4/long_ref.json (dump_long.py)")
+    val ref = Json.fromText(java.nio.file.Files.readString(f))
+    val ids = ref("ids").list.map(_.int).toArray
+    val answer = ref("answer").list.map(_.int).toVector
+    val refTop = ref("top8").list.map(t => t.list.head.int -> t.list(1).double.toFloat)
+    given mlx.Scope = new mlx.Scope
+    val state = model.newState()
+    val t0 = System.nanoTime()
+    var logits = model.logits(ids, state)
+    logits.eval()
+    val prefill = (System.nanoTime() - t0) / 1e9
+    println(f"  prefill ${ids.length} tokens: $prefill%.1f s (${ids.length / prefill}%.0f tok/s)")
+    val ours = logits.toFloats
+    val top = ours.zipWithIndex.sortBy(-_._1).take(8).map(_._2).toVector
+    println(s"  ours top 8: ${top.map(i => s"$i:${ours(i)}").mkString(" ")}")
+    println(s"  reference:  ${refTop.map((i, v) => s"$i:$v").mkString(" ")}")
+    val out = Vector.newBuilder[Int]
+    var next = top.head
+    var steps = 0
+    val t1 = System.nanoTime()
+    while steps < 12 do
+      out += next
+      logits = model.logits(Array(next), state)
+      next = mlx.Mlx.argmax(logits, -1).toInts.head
+      steps += 1
+    println(f"  decode: ${12 / ((System.nanoTime() - t1) / 1e9)}%.1f tok/s at ${ids.length} tokens of context")
+    val got = out.result()
+    println(s"  ours:      $got")
+    println(s"  reference: ${answer.take(12)}")
+    assertEquals(top.head, refTop.head._1)
+    assert(top.take(3).toSet == refTop.take(3).map(_._1).toSet || top.take(2).toSet == refTop.take(2).map(_._1).toSet,
+      s"the top places: $top against ${refTop.map(_._1)}")
+  }

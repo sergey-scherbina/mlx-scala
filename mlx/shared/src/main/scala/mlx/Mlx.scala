@@ -201,6 +201,9 @@ object Mlx:
   /** softmax(q·kᵀ·scale)·v over [batch, heads, length, head_dim]; the causal mask when asked */
   def attention(q: Arr, k: Arr, v: Arr, scale: Float, causal: Boolean)(using s: Scope): Arr =
     s.own(Okm.sdpa(q.h, k.h, v.h, scale, causal))
+  /** attention under a mask array (boolean: true = may attend; or additive), broadcast to [B, H, Lq, Lk] */
+  def attentionMasked(q: Arr, k: Arr, v: Arr, scale: Float, mask: Arr)(using s: Scope): Arr =
+    s.own(Okm.sdpaMask(q.h, k.h, v.h, scale, mask.h))
 
   /** arrays into a .safetensors file, by name, with string metadata */
   def saveSafetensors(path: String, arrays: Seq[(String, Arr)], metadata: Map[String, String] = Map.empty): Unit =

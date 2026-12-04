@@ -200,6 +200,11 @@ void* okm_sdpa(void* q, void* k, void* v, float scale, int causal) {
     (mlx_array){0}, false, S));
 }
 
+// attention with a mask given as an array: boolean (true: may attend) or additive, broadcast to [B, H, Lq, Lk]
+void* okm_sdpa_mask(void* q, void* k, void* v, float scale, void* mask) {
+  RET(mlx_fast_scaled_dot_product_attention(&r, A(q), A(k), A(v), scale, "array", A(mask), (mlx_array){0}, false, S));
+}
+
 // a custom Metal kernel: made once, applied with its outputs' shapes and types, its grid, its template arguments
 // (kind 0: an int, 1: a dtype, 2: a bool)
 void* okm_kernel_new(const char* name, const char** inputs, int n_in, const char** outputs, int n_out,

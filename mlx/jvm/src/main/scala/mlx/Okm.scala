@@ -104,6 +104,7 @@ private[mlx] object Okm:
   private val hRmsNorm = fn("okm_rms_norm", J, J, J, F)
   private val hRope = fn("okm_rope", J, J, I, I, F, F, I)
   private val hSdpa = fn("okm_sdpa", J, J, J, J, F, I)
+  private val hSdpaMask = fn("okm_sdpa_mask", J, J, J, J, F, J)
   private val hLoadOpen = fn("okm_load_open", J, J)
   private val hMapTensor = fn("okm_map_tensor", J, J, J, J, I, J, I, I)
   private val hBuffer = fn("okm_buffer", J, J, I, I)
@@ -255,6 +256,8 @@ private[mlx] object Okm:
     hRope.invokeExact(x, dims, if traditional then 1 else 0, base, scale, offset)
   def sdpa(q: Long, k: Long, v: Long, scale: Float, causal: Boolean): Long =
     hSdpa.invokeExact(q, k, v, scale, if causal then 1 else 0)
+
+  def sdpaMask(q: Long, k: Long, v: Long, scale: Float, mask: Long): Long = hSdpaMask.invokeExact(q, k, v, scale, mask)
 
   def subtract(a: Long, b: Long): Long = hSubtract.invokeExact(a, b)
   def silu(a: Long): Long = hSilu.invokeExact(a)
