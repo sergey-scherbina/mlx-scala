@@ -26,11 +26,11 @@ have a QSA indexer (`indexer_*`: budget 2048, compress 4); PLE on the layers `pl
 4. [x] Gated residual (hyper-connections): mixer + `attn_`/`mlp_` mix, inject, combine — compare after layer 0.
 5. [x] Linear attention (Gated DeltaNet) with Qwen4's qk-norm/gates: reuse Qwen35's; compare after layers 0..2.
 6. [x] MoE block (256 experts, shared expert + gate): reuse Qwen35's; compare after layer 0 (MLP part).
-7. [ ] QSA attention + indexer (full-attention layers 3, 7, ...): by ops first (mask from the indexer's selection),
+7. [~] QSA attention (DONE up to the 2048-token budget, where the selection takes every block = plain causal attention; the sparse selection for longer contexts NOT yet) + indexer (full-attention layers 3, 7, ...): by ops first (mask from the indexer's selection),
        a Metal kernel only if too slow; compare after layer 3.
 8. [x] PLE + n-gram embedding (DONE: NGram hashing on the host, rows read from the mapped shards; layers 1, 2 = 0.9 %, 1.3 %): row reader over safetensors byte ranges (as ple_storage.py), hashing
        (splitmix64, layer_multipliers, heads offsets), the short conv; compare after layer 2.
-9. [ ] Whole model: logits at the last prompt position vs `ref_logits_ple.json` (top-8 within bf16 tolerance),
+9. [~] Whole model (DONE for ≤ 2048 tokens: greedy "17 multiplied by 23 equals 391.", mlx_vlm's "17 × 23 equals 391." — a near tie flips at token 3; logits drift 24 % mean, top 2 equal, the layers 0..39 drift 0.7 % → 12 %): logits at the last prompt position vs `ref_logits_ple.json` (top-8 within bf16 tolerance),
        greedy answer `17 × 23 equals 391.`; decode with caches (KvCache for QSA, linear states) 
 10. [ ] okay-mlx: `MlxBackend` picks Qwen4 by `model_type`; serve; Claude Code/opencode smoke test; measure tok/s.
 11. [ ] MTP head (`mtp.*`, in the checkpoint), drafts; PrefixCache snapshots with the hyper-connection streams.
@@ -59,3 +59,8 @@ step; log findings below.
   with 248046 layer 1 was 2.75 % off, with 248044 0.9 %. Layers 0..2 vs mlx_vlm: 0.69 %, 0.90 %, 1.28 % mean relative.
   Left: the full attention + QSA indexer (layer 3, 7, ...), then the whole 40 layers + lm_head vs ref logits, decode
   states (PLE window + token history, linear states, KV + indexer cache), okay-mlx, MTP.
+- 2026-12-04: the whole model runs (prefill + decode with linear/KV/PLE states) — Qwen4Suite "greedy". Open:
+  (a) numeric drift vs mlx_vlm grows 0.7 % (layer 0) → 12 % (layer 39): find a systematic cause (softmax precise? the
+  routers, q/k normalisation in bf16 as Qwen4's `_normalize_qk`, mean in float32) — per-op dumps of layer 0;
+  (b) SPEED: 185 s for load + 37-token prefill + 13 decode steps — about 10 s a token, something pathological;
+  (c) the sparse selection past 2048 tokens (indexer); (d) okay-mlx; (e) MTP.

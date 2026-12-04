@@ -168,6 +168,17 @@ object Qwen4:
     val f = dir.resolve("config.json")
     Files.exists(f) && Json.fromText(Files.readString(f)).field("model_type").exists(_.string == "qwen4_moe")
 
+/** a PLE layer's state between steps: the last tokens of the history (the n-gram's context) and the short
+ * convolution's window (its last inputs) */
+final class PleState(val history: Array[Int]):
+  var tokens: Array[Int] = history
+  var window: Arr | Null = null
+
+/** Qwen4's state: a layer's cache (linear state or KV) and each PLE layer's */
+final class Qwen4State(val caches: Vector[LinearState | KvCache], val ple: Map[Int, PleState]):
+  def close(): Unit = caches.foreach { case c: KvCache => c.close(); case l: LinearState => l.close() }
+  def offset: Int = caches.collectFirst { case c: KvCache => c.offset }.getOrElse(0)
+
 /** Qwen4-35B-A3B on MLX, in the pieces SPRINT.md checks one by one against mlx_vlm's qwen4_exp: the residual a
  * stream of `hcCount` copies mixed by hyper-connections, a layer = (attention or linear) then the experts, each
  * behind its own mixing; after the last layer a mixer, no final norm. What is not here yet: the full attention
@@ -249,6 +260,13 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
     lazy val aLog: Arr = w(s"$p.linear_attn.A_log")
     lazy val dtBias: Arr = w(s"$p.linear_attn.dt_bias")
     lazy val gNorm: Arr = w(s"$p.linear_attn.norm.weight")
+    // full attention
+    lazy val q: QLinear = lin(s"$p.self_attn.q_proj")
+    lazy val k: QLinear = lin(s"$p.self_attn.k_proj")
+    lazy val v: QLinear = lin(s"$p.self_attn.v_proj")
+    lazy val o: QLinear = lin(s"$p.self_attn.o_proj")
+    lazy val qNorm: Arr = centred(s"$p.self_attn.q_norm.weight")
+    lazy val kNorm: Arr = centred(s"$p.self_attn.k_norm.weight")
     // the mixture of experts
     val router: Arr = w(s"$p.mlp.gate.weight")
     val sharedGate: QLinear = lin(s"$p.mlp.shared_expert.gate_proj")
@@ -296,10 +314,11 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
       for (j, k) <- order.zipWithIndex do back(j) = k
       take(sortedRows, ints(back, back.length), 0)
 
-    def apply(x: Arr, ids: Array[Int], previous: Array[Int])(using Scope): Arr =
+    def apply(x: Arr, ids: Array[Int], st: PleState)(using Scope): Arr =
       val n = x.dim(1)
       val dt = x.dtype
-      val picked = NGram.rows(config, index, previous, ids, ngramEos)
+      val picked = NGram.rows(config, index, st.tokens, ids, ngramEos)
+      st.tokens = (st.tokens ++ ids).takeRight(ngramSize - 1)
       val emb = reshape(lookup(picked.flatten), 1, n, pleDim)
       val keys = groupNorm(keyProj(emb), normKey)
       val values = valueProj(emb)
@@ -312,8 +331,11 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
         where(greater(zero, dot), negative(sqrt(maximum(negative(dot), floor))), zero))
       val gated = reshape(multiply(sigmoid(gate), expandDims(values, -2)), 1, n, streamDim)
       val normed = reshape(groupNorm(gated, normConv), 1, n, streamDim)
-      val pad = zeros(Seq(1, (pleConvKernel - 1) * ngramSize, streamDim), dt)
-      val c = silu(conv1d(concatenate(Seq(pad, normed), 1), conv, dilation = ngramSize, groups = streamDim))
+      val keep = (pleConvKernel - 1) * ngramSize
+      val pad = if st.window == null then zeros(Seq(1, keep, streamDim), dt) else st.window.nn
+      val input = concatenate(Seq(pad, normed), 1)
+      st.window = Scope(own)(contiguous(slice(input, Seq(0, n, 0), Seq(1, n + keep, streamDim))).eval())
+      val c = silu(conv1d(input, conv, dilation = ngramSize, groups = streamDim))
       add(gated, c)
 
   private val ples: Map[Int, Ple] = (0 until layers).filter(config.hasPle)
@@ -381,20 +403,65 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
     val gated = astype(multiply(astype(rmsNorm(y, l.gNorm, eps), Dtype.Float32), sigmoid(astype(z, Dtype.Float32))), dt)
     l.out(reshape(gated, 1, n, valueDim))
 
+  /** a head's norm (centred weight, float32 inside) */
+  private def headNorm(x: Arr, w1p: Arr)(using Scope): Arr = astype(rmsNorm(astype(x, Dtype.Float32), w1p, eps), x.dtype)
+
+  /** a full-attention layer on x [1, n, H]: queries with an output gate (the projection's second half), q and k normed
+   * per head, partial RoPE, causal attention over the cache. Up to the indexer's budget (2048 tokens) the sparse
+   * selection takes every block, so this IS Qwen4's attention; past it, the selection is not ported yet */
+  private def attention(l: Layer, x: Arr, cache: KvCache)(using Scope): Arr =
+    val n = x.dim(1)
+    val offset = cache.offset
+    require(offset + n <= indexerBudget, s"past ${indexerBudget} tokens the QSA selection is needed (not ported yet)")
+    val qg = reshape(l.q(x), 1, n, heads, 2 * headDim)
+    val q = slice(qg, Seq(0, 0, 0, 0), Seq(1, n, heads, headDim))
+    val gate = reshape(slice(qg, Seq(0, 0, 0, headDim), Seq(1, n, heads, 2 * headDim)), 1, n, heads * headDim)
+    val qs = rope(transpose(headNorm(q, l.qNorm), 0, 2, 1, 3), ropeDims, false, ropeTheta, 1f, offset)
+    val ks = rope(transpose(headNorm(reshape(l.k(x), 1, n, kvHeads, headDim), l.kNorm), 0, 2, 1, 3), ropeDims, false,
+      ropeTheta, 1f, offset)
+    val vs = transpose(reshape(l.v(x), 1, n, kvHeads, headDim), 0, 2, 1, 3)
+    val (keys, values) = cache.update(ks, vs)
+    val a = Mlx.attention(qs, keys, values, (1.0 / math.sqrt(headDim)).toFloat, causal = n > 1)
+    l.o(multiply(reshape(transpose(a, 0, 2, 1, 3), 1, n, heads * headDim), sigmoid(gate)))
+
   /** the streams [1, n, hc·H] of ids [1, n]: the embedding, tiled */
   def embedStreams(ids: Arr)(using Scope): Arr =
     val e = reshape(embed.rows(reshape(ids, ids.dim(1))), 1, ids.dim(1), hidden)
     concatenate(Seq.fill(hcCount)(e), -1)
 
   /** the layer i's output on the streams (linear layers only so far), its state moved on */
-  def layer(i: Int, x0: Arr, st: LinearState, ids: Array[Int])(using Scope): Arr =
+  def layer(i: Int, x0: Arr, state: Qwen4State, ids: Array[Int])(using Scope): Arr =
     val l = blocks(i)
-    require(l.linear, s"layer $i: full attention is not ported yet")
-    val x = ples.get(i).fold(x0)(p => add(x0, p(x0, ids, Array.fill(ngramSize - 1)(ngramEos))))
+    val x = ples.get(i).fold(x0)(p => add(x0, p(x0, ids, state.ple(i))))
     val (mixed, gate) = l.attnHyper(x)
-    val a = back(x, linearAttention(l, mixed, st), gate.nn)
+    val branch = state.caches(i) match
+      case s: LinearState => linearAttention(l, mixed, s)
+      case c: KvCache => attention(l, mixed, c)
+    val a = back(x, branch, gate.nn)
     val (mixed2, gate2) = l.mlpHyper(a)
     back(a, moe(l, mixed2), gate2.nn)
+
+  /** a fresh state: nothing fed yet (the PLE's history all eos) */
+  def newState(): Qwen4State = Qwen4State(
+    blocks.map(l => if l.linear then LinearState() else KvCache(kvHeads, headDim)),
+    ples.keys.map(i => i -> PleState(Array.fill(ngramSize - 1)(ngramEos))).toMap)
+
+  /** the final mixer of the streams: [1, n, H] */
+  def mixed(x: Arr)(using Scope): Arr = mixer(x)._1
+
+  /** the logits [1, vocab] after the last of `ids`, the state moved on by them */
+  def logits(ids: Array[Int], states: Qwen4State)(using s: Scope): Arr =
+    var h = Scope(s)(embedStreams(ints(ids, 1, ids.length)))
+    for i <- 0 until layers do
+      val x = h
+      h = Scope(s)(layer(i, x, states, ids))
+      s.release(x)
+    val last = Scope(s) {
+      val m = mixed(h)
+      lmHead(slice(m, Seq(0, ids.length - 1, 0), Seq(1, ids.length, hidden)))
+    }
+    s.release(h)
+    reshape(last, 1, vocab)
 
   def close(): Unit = own.close()
 
