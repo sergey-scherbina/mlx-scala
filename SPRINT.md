@@ -79,3 +79,8 @@ step; log findings below.
   `.moveTo(own)` + release (a stored array owned by a layer's scope was freed under us: SIGSEGV).
   A manifest of mlx_vlm's external PLE view holds byte offsets: rebuild it (prepare_external_ple_model) after the
   shards were realigned in place, else NaN.
+- 2026-12-04: LONG-CONTEXT DECODE FIXED. n = 1 past the budget: the indexer's best blocks + the incomplete block's tokens
+  are GATHERED from the KV cache (no mask), plain sdpa over ~2051 keys; all 12 answer tokens equal mlx_vlm's. The slowness was
+  MLX's buffer cache (7 GB after a 12k prefill, beside 20 GB of weights → paged out): `Qwen4Load` sets cache limit 1 GB
+  (MLX_SCALA_CACHE_GB). Now: prefill 380 tok/s (mlx_vlm 195), decode 34 tok/s at 12341 tokens of context.
+  The numbers are noisy when the machine is shared (other sessions on the GPU/RAM): measure with the gateway stopped.

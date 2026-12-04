@@ -441,19 +441,28 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
   /** a head's norm (centred weight, float32 inside) */
   private def headNorm(x: Arr, w1p: Arr)(using Scope): Arr = astype(rmsNorm(astype(x, Dtype.Float32), w1p, eps), x.dtype)
 
-  /** the sparse selection's MASK for the n queries at positions offset.. of a context of `len` keys [1, 1, n, len]:
-   * a query sees the whole causal past while its complete blocks (of `indexerCompress` tokens) number no more than
-   * the budget's `topk`; past that, only the `topk` blocks the indexer scores highest (relu(q·blockKey), summed over
-   * its heads) and the tokens of its incomplete last block. As mlx_vlm's `Qwen4ExpQSAIndexer` (`build_mask`) */
-  private def sparseMask(l: Layer, x: Arr, idx: IndexState, offset: Int)(using Scope): Arr =
+  /** a stage's time into `Qwen4.spent`, with a wait after it (only with `Qwen4.profile`) */
+  private def stage[T](name: String)(f: => T): T =
+    if !Qwen4.profile then f
+    else
+      val t = System.nanoTime()
+      val r = f
+      r match
+        case a: Arr => a.eval()
+        case (a: Arr, b) => a.eval(); b match { case g: Arr => g.eval(); case _ => () }
+        case _ => ()
+      Qwen4.spent.synchronized(Qwen4.spent(name) = Qwen4.spent.getOrElse(name, 0L) + System.nanoTime() - t)
+      r
+  /** the indexer's score of each complete block for the n queries at positions offset.. [1, n, B]: relu(q · blockKey)
+   * summed over the indexer's heads, over √d. The blocks not made yet are made first (the mean of a block's raw
+   * keys, normed, rotated at its first position), kept in `idx` */
+  private def blockScores(l: Layer, x: Arr, idx: IndexState, offset: Int)(using Scope): Arr =
     val n = x.dim(1)
     val len = offset + n
     val ratio = indexerCompress
-    val topk = indexerBudget / ratio
     val d = indexerHeadDim
     val complete = len / ratio
     val qk = reshape(l.indexQk(x), 1, n, indexerHeads + indexerKvHeads, d)
-    // the blocks not made yet: the mean of each block's raw keys, normed, rotated at the block's first position
     if idx.count < complete then
       val from = idx.count
       val m = complete - from
@@ -468,8 +477,34 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
     val query = rope(transpose(headNorm(slice(qk, Seq(0, 0, 0, 0), Seq(1, n, indexerHeads, d)), l.indexQNorm), 0, 2, 1, 3),
       ropeDims, false, ropeTheta, 1f, offset)
     val keys = transpose(astype(idx.blocks.nn, Dtype.Float32), 0, 1, 3, 2) // [1, 1, d, B]
-    val scores0 = divide(sum(maximum(matmul(astype(query, Dtype.Float32), keys), scalar(0f)), 1),
-      scalar(math.sqrt(d).toFloat)) // [1, n, B]
+    divide(sum(maximum(matmul(astype(query, Dtype.Float32), keys), scalar(0f)), 1), scalar(math.sqrt(d).toFloat))
+
+  /** ONE QUERY's (a decode step's) selected positions: the tokens of the `topk` best blocks and of the incomplete
+   * last block [S] — the keys and values taken from the cache, no mask */
+  private def decodePositions(l: Layer, x: Arr, idx: IndexState, offset: Int)(using Scope): Arr =
+    val len = offset + 1
+    val ratio = indexerCompress
+    val topk = indexerBudget / ratio
+    val complete = len / ratio
+    val scores = blockScores(l, x, idx, offset)                     // [1, 1, B]: every block is complete and visible
+    val kth = complete - topk
+    val best = slice(argpartition(scores, kth, -1), Seq(0, 0, kth), Seq(1, 1, complete))   // [1, 1, topk]
+    val within = ints(Array.tabulate(ratio)(identity), 1, 1, ratio)
+    val inBlocks = reshape(add(expandDims(multiply(astype(best, Dtype.Int32), int(ratio)), -1), within), topk * ratio)
+    if len == complete * ratio then inBlocks
+    else concatenate(Seq(inBlocks, ints(Array.tabulate(len - complete * ratio)(complete * ratio + _), len - complete * ratio)), 0)
+
+  /** the sparse selection's MASK for the n queries at positions offset.. of a context of `len` keys [1, 1, n, len]:
+   * a query sees the whole causal past while its complete blocks (of `indexerCompress` tokens) number no more than
+   * the budget's `topk`; past that, only the `topk` blocks the indexer scores highest and the tokens of its
+   * incomplete last block. As mlx_vlm's `Qwen4ExpQSAIndexer` (`build_mask`) */
+  private def sparseMask(l: Layer, x: Arr, idx: IndexState, offset: Int)(using Scope): Arr =
+    val n = x.dim(1)
+    val len = offset + n
+    val ratio = indexerCompress
+    val topk = indexerBudget / ratio
+    val complete = len / ratio
+    val scores0 = blockScores(l, x, idx, offset)
     // each query's complete blocks, and where its causal past ends — on the host
     val ends = Array.tabulate(n)(j => offset + j + 1)
     val completes = ends.map(_ / ratio)
@@ -504,9 +539,12 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
     // the indexer's raw key of every position, kept always: a long context's blocks are made from them
     val rawNew = reshape(slice(reshape(l.indexQk(x), 1, n, indexerHeads + indexerKvHeads, indexerHeadDim),
       Seq(0, 0, indexerHeads, 0), Seq(1, n, indexerHeads + indexerKvHeads, indexerHeadDim)), 1, n, indexerHeadDim)
-    val raw0 = idx.raw
-    idx.raw = (if raw0 == null then rawNew else concatenate(Seq(raw0.nn, rawNew), 1)).eval().moveTo(own)
-    if raw0 != null then own.release(raw0.nn)
+    stage("idx raw") {
+      val raw0 = idx.raw
+      idx.raw = (if raw0 == null then rawNew else concatenate(Seq(raw0.nn, rawNew), 1)).eval().moveTo(own)
+      if raw0 != null then own.release(raw0.nn)
+      idx.raw.nn
+    }
     val qg = reshape(l.q(x), 1, n, heads, 2 * headDim)
     val q = slice(qg, Seq(0, 0, 0, 0), Seq(1, n, heads, headDim))
     val gate = reshape(slice(qg, Seq(0, 0, 0, headDim), Seq(1, n, heads, 2 * headDim)), 1, n, heads * headDim)
@@ -518,6 +556,10 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
     val scale = (1.0 / math.sqrt(headDim)).toFloat
     val a =
       if len / indexerCompress <= indexerBudget / indexerCompress then Mlx.attention(qs, keys, values, scale, causal = n > 1)
+      else if n == 1 then
+        val at = stage("positions")(decodePositions(l, x, idx, offset))
+        val (kSel, vSel) = stage("gather")((take(keys, at, 2), take(values, at, 2)))
+        stage("sdpa")(Mlx.attention(qs, kSel, vSel, scale, causal = false))
       else Mlx.attentionMasked(qs, keys, values, scale, sparseMask(l, x, idx, offset))
     l.o(multiply(reshape(transpose(a, 0, 2, 1, 3), 1, n, heads * headDim), sigmoid(gate)))
 
@@ -530,17 +572,6 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
   def layer(i: Int, x0: Arr, state: Qwen4State, ids: Array[Int])(using Scope): Arr =
     val l = blocks(i)
     val x = ples.get(i).fold(x0)(p => add(x0, p(x0, ids, state.ple(i))))
-    def stage[T](name: String)(f: => T): T =
-      if !Qwen4.profile then f
-      else
-        val t = System.nanoTime()
-        val r = f
-        r match
-          case a: Arr => a.eval()
-          case (a: Arr, b) => a.eval(); b match { case g: Arr => g.eval(); case _ => () }
-          case _ => ()
-        Qwen4.spent.synchronized(Qwen4.spent(name) = Qwen4.spent.getOrElse(name, 0L) + System.nanoTime() - t)
-        r
     val (mixed, gate) = stage("attnHyper")(l.attnHyper(x))
     val branch = stage(if l.linear then "linear" else "attention")(state.caches(i) match
       case s: LinearState => linearAttention(l, mixed, s)
@@ -586,6 +617,10 @@ object Qwen4Load:
   /** the weights of the trunk, mapped: the n-gram tables, the vision tower and the MTP head left unread */
   def apply(dir: Path, mapped: Boolean = SafeTensors.mappedByDefault): Qwen4 =
     Mlx.init()
+    // MLX keeps freed buffers for reuse: after a long prompt 7 GB of them beside the 20 GB of weights made a step 5×
+    // slower (the weights paged out). A small limit: prefill 380 tok/s, decode 34 tok/s at 12k tokens (SPRINT.md).
+    // MLX_SCALA_CACHE_GB changes it
+    Mlx.setCacheLimit((sys.env.get("MLX_SCALA_CACHE_GB").map(_.toDouble).getOrElse(1.0) * 1e9).toLong)
     val config = Qwen4Config(Json.fromText(Files.readString(dir.resolve("config.json"))))
     val own = new Scope
     given Scope = own

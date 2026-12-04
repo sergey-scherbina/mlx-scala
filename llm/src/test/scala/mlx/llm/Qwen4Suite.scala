@@ -182,6 +182,7 @@ class Qwen4Suite extends munit.FunSuite:
     val ref = Json.fromText(java.nio.file.Files.readString(f))
     val ids = ref("ids").list.map(_.int).toArray
     val answer = ref("answer").list.map(_.int).toVector
+    sys.env.get("Q4_CACHE_GB").foreach(g => mlx.Mlx.setCacheLimit((g.toDouble * 1e9).toLong))
     val refTop = ref("top8").list.map(t => t.list.head.int -> t.list(1).double.toFloat)
     given mlx.Scope = new mlx.Scope
     val state = model.newState()
@@ -210,4 +211,39 @@ class Qwen4Suite extends munit.FunSuite:
     assertEquals(top.head, refTop.head._1)
     assert(top.take(3).toSet == refTop.take(3).map(_._1).toSet || top.take(2).toSet == refTop.take(2).map(_._1).toSet,
       s"the top places: $top against ${refTop.map(_._1)}")
+  }
+
+  test("a decode step at a long context (printed stages): 2600 tokens of the long prompt, then one token") {
+    need()
+    val f = java.nio.file.Path.of(sys.props("user.home"), "work", "my", "okay-desk-private", "qwen4", "long_ref.json")
+    assume(java.nio.file.Files.exists(f), "no long_ref.json")
+    val ids = Json.fromText(java.nio.file.Files.readString(f))("ids").list.map(_.int).take(sys.env.get("Q4_TOKENS").map(_.toInt).getOrElse(2600)).toArray
+    given mlx.Scope = new mlx.Scope
+    sys.env.get("Q4_CACHE_GB").foreach(g => mlx.Mlx.setCacheLimit((g.toDouble * 1e9).toLong))
+    val state = model.newState()
+    model.logits(ids, state).eval()
+    def mem(tag: String) = println(f"  memory $tag: active ${mlx.Mlx.activeMemory / 1e9}%.1f GB, cache ${mlx.Mlx.cacheMemory / 1e9}%.1f GB, " +
+      f"peak ${mlx.Mlx.peakMemory / 1e9}%.1f GB")
+    mem("after the prefill")
+    if sys.env.contains("Q4_CLEAR") then { mlx.Mlx.clearCache(); mem("after clearCache") }
+    def step(tag: String) =
+      Qwen4.spent.clear()
+      Qwen4.profile = true
+      val t = System.nanoTime()
+      model.logits(Array(16), state).eval()
+      Qwen4.profile = false
+      println(f"  $tag: step ${(System.nanoTime() - t) / 1e6}%.0f ms (moe ${Qwen4.spent.getOrElse("moe", 0L) / 1e6}%.0f)")
+    step("first"); step("second")
+    if sys.env.contains("Q4_TOUCH") then
+      val other = model.newState()
+      model.logits(ids.take(600), other).eval()
+      other.close()
+      step("after touching the weights with a 600-token prefill")
+    Qwen4.spent.clear()
+    Qwen4.profile = true
+    val t = System.nanoTime()
+    model.logits(Array(16), state).eval()
+    Qwen4.profile = false
+    println(f"  step ${(System.nanoTime() - t) / 1e6}%.0f ms; stages: " +
+      Qwen4.spent.map((k, v) => f"$k ${v / 1e6}%.0f").mkString(", "))
   }
