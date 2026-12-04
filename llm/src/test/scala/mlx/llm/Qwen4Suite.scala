@@ -7,6 +7,9 @@ import java.nio.file.Files
 /** Qwen4-35B-A3B (mlx-community oQ4e-mtp), when it is in the HuggingFace cache: the config read, the loader's tensor
  * names equal to the checkpoint's (both ways: none missing, none left over but the vision tower's and the MTP's) */
 class Qwen4Suite extends munit.FunSuite:
+  private val QWEN4_PROMPT = Vector(248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 974, 13, 248046, 198, 248045,
+    846, 198, 3710, 369, 220, 16, 22, 9, 17, 18, 30, 21134, 303, 799, 11316, 13, 248046, 198, 248045, 74455, 198,
+    248068, 248069)
   private val repo = "mlx-community/Qwen4-35B-A3B-oQ4e-mtp"
   private lazy val dir = Models.snapshot(repo)
   private def need() = assume(dir.isDefined, s"$repo is not in the HuggingFace cache")
@@ -38,4 +41,15 @@ class Qwen4Suite extends munit.FunSuite:
     assertEquals(want.diff(have).toVector.sorted.take(10), Vector.empty[String], "named but not in the checkpoint")
     val rest = have.diff(want).filterNot(k => k.startsWith("vision_tower.") || k.startsWith("mtp.")).toVector.sorted
     assertEquals(rest.take(10), Vector.empty[String], "in the checkpoint but not named")
+  }
+
+  // the ids of the prompt mlx_vlm's reference ran (okay-desk-private/qwen4/ref.py): "What is 17*23? Answer in one
+  // sentence." as a user turn, thinking off. The oQ4e checkpoint ships a tiktoken tokenizer (Python code); the
+  // -4bit-text repository's tokenizer.json and template are the same vocabulary
+  test("the chat: the reference's prompt ids, from the -4bit-text repository's tokenizer.json and template") {
+    val text = Models.snapshot("mlx-community/Qwen4-35B-A3B-4bit-text")
+    assume(text.isDefined, "mlx-community/Qwen4-35B-A3B-4bit-text is not in the HuggingFace cache")
+    val chat = Chat.load(text.get)
+    val ids = chat.ask("What is 17*23? Answer in one sentence.", Map("enable_thinking" -> false)).toVector
+    assertEquals(ids, QWEN4_PROMPT)
   }

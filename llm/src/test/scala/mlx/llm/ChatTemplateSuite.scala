@@ -23,3 +23,18 @@ class ChatTemplateSuite extends munit.FunSuite:
   test("strftime_now's date: the civil calendar"):
     assertEquals(ChatTemplate.strftime("%A %d %B %Y %H:%M:%S", 1793268000000L), "Thursday 29 October 2026 10:00:00")
     assertEquals(ChatTemplate.strftime("%Y-%m-%d %a %b", 951782400000L), "2000-02-29 Tue Feb")
+
+  test("a comment's quotes are text: {# the processor's #} ends at its #}"):
+    val t = ChatTemplate.parse("a{#- the processor's input -#} b{# \"x #}c{{ 1 }}")
+    assertEquals(t.render(Map.empty), "ab" + "c1")
+
+  test("{% generation %} (transformers' assistant mask) renders its body as it is"):
+    val t = ChatTemplate.parse("a{% generation %}{{ 1 }}b{% endgeneration %}c")
+    assertEquals(t.render(Map.empty), "a1bc")
+
+  test("sort: by the items, by an attribute, reversed — stable"):
+    val t = ChatTemplate.parse("{% for x in xs | sort %}{{ x }}{% endfor %}|{% for m in ms | sort(attribute='p') %}" +
+      "{{ m.n }}{% endfor %}|{% for x in xs | sort(reverse=true) %}{{ x }}{% endfor %}")
+    val ms = Vector("c" -> 2L, "a" -> 1L, "b" -> 1L).map((n, p) => ChatTemplate.fromJson(
+      Json.obj("n" -> Json.Str(n), "p" -> Json.Num(p))))
+    assertEquals(t.render(Map("xs" -> Vector(3L, 1L, 2L), "ms" -> ms)), "123|abc|321")

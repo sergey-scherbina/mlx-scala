@@ -93,7 +93,8 @@ object ChatTemplate:
               text = text.substring(0, nl + 1)
           out += Tok.Text(text)
           val close = kind match { case '{' => "}}"; case '%' => "%}"; case _ => "#}" }
-          val end = findClose(open + 2, close)
+          // a comment's quotes are text (`{# the processor's #}`): its end is the first delimiter
+          val end = if kind == '#' then src.indexOf(close, open + 2) else findClose(open + 2, close)
           if end < 0 then throw TemplateError(s"unclosed tag at $open")
           var inner = src.substring(open + 2, end)
           if inner.startsWith("-") || inner.startsWith("+") then inner = inner.drop(1)
@@ -137,6 +138,8 @@ object ChatTemplate:
     case For(targets: Vector[String], iter: Expr, cond: Option[Expr], body: Vector[Node], otherwise: Vector[Node])
     case SetVar(name: String, attr: Option[String], value: Expr)
     case Macro(name: String, params: Vector[(String, Option[Expr])], body: Vector[Node])
+    /** its body as it is: `{% generation %}`, transformers' mark of the assistant's tokens (no text of its own) */
+    case Inline(body: Vector[Node])
 
   enum Expr:
     case Lit(v: Any)
@@ -215,6 +218,7 @@ object ChatTemplate:
         val params = p.params()
         p.end()
         Node.Macro(name, params, block(Set("endmacro"))._1)
+      case "generation" => Node.Inline(block(Set("endgeneration"))._1)
       case other => throw TemplateError(s"a statement not supported: {% $other %}")
 
     private def topLevelEquals(s: String): Int =
@@ -506,6 +510,7 @@ object ChatTemplate:
               case ns: Namespace => ns.attrs(attr) = eval(value, f)
               case other => throw TemplateError(s"cannot set $attr of ${str(other)}")
           case Node.Macro(name, params, body) => f.vars(name) = MacroV(params, body, root)
+          case Node.Inline(body) => exec(body, f, out)
 
     private def bind(g: Frame, targets: Vector[String], x: Any): Unit =
       if targets.length == 1 then g.vars(targets.head) = x
@@ -692,6 +697,20 @@ object ChatTemplate:
         case _ => 0L
       case "abs" => v match { case n: Long => math.abs(n); case d: Double => math.abs(d); case o => o }
       case "unique" => iterate(v).distinct
+      case "sort" =>
+        // jinja2's: stable, by the items or their `attribute` (a dotted path), reversed by `reverse`
+        val attr = kwargs.get("attribute").orElse(args.lift(2)).filter(_ != null).map(str)
+        def key(x: Any): Any = attr.fold(x)(_.split('.').foldLeft(x) {
+          case (m: VectorMap[?, ?], a) => m.asInstanceOf[VectorMap[String, Any]].getOrElse(a, Undefined)
+          case (_, _) => Undefined
+        })
+        def less(a: Any, b: Any): Boolean = (a, b) match
+          case (x: Long, y: Long) => x < y
+          case (x: Number, y: Number) => x.doubleValue < y.doubleValue
+          case (x: String, y: String) => x.compareTo(y) < 0
+          case _ => throw TemplateError(s"sort: ${str(a)} and ${str(b)} are not comparable")
+        val sorted = iterate(v).sortWith((a, b) => less(key(a), key(b)))
+        if kwargs.get("reverse").orElse(args.headOption).exists(truth) then sorted.reverse else sorted
       case "reverse" => v match { case s: String => s.reverse; case o => iterate(o).reverse }
       case other => throw TemplateError(s"a filter not supported: $other")
 

@@ -19,7 +19,7 @@ have a QSA indexer (`indexer_*`: budget 2048, compress 4); PLE on the layers `pl
 ## Steps (each: its own test against the reference, then commit + push)
 1. [~] Config + weights (config + names DONE, Qwen4Suite: names equal the checkpoint's both ways; loader next): parse `qwen4_moe` config (text_config), per-tensor bits/group from `quantization`,
        load the resident shards (skip PLE shards); a loader test that names every tensor used.
-2. [ ] Tokenizer + chat: `tokenizer.json`/`chat_template.jinja` of the -4bit-text repo for oQ4e (same vocab? check
+2. [x] Tokenizer + chat (DONE: the 37 reference ids exactly; ChatTemplate learned `{% generation %}`, `sort`, comments with quotes): `tokenizer.json`/`chat_template.jinja` of the -4bit-text repo for oQ4e (same vocab? check
        ids: prompt = 37 tokens as in ref_logits.json); our `Tokenizer`/`ChatTemplate` give the same ids.
 3. [x] Dump per-layer reference activations (python, mlx_vlm): embeddings, after layer 0 / 3 / 39, final logits,
        into the qwen4 dir — the points the port is compared at.
@@ -47,3 +47,7 @@ step; log findings below.
   `layer{0,1,2,3,4,7,20,39}` [1,37,8192] (4 streams × 2048, bf16→f32), `mixed` [1,37,2048], `logits_last` [1,248320].
   Forward: embed → tile ×4 → 40 × (ple? + attn_hc → branch → inject; mlp_hc → moe → inject) → mixer → lm_head
   (no final norm; the mixer's hc_norm is it). RMSNorm weights are centred: y·(1+w); hc_norm is grouped by 2048.
+- 2026-12-04: step 2 done (Qwen4Suite "the chat"): our Tokenizer + ChatTemplate on the -4bit-text repo's tokenizer.json /
+  chat_template.jinja give the reference's 37 ids. To SERVE oQ4e (it ships only tiktoken.model + Python): copy
+  tokenizer.json, chat_template.jinja (+ vocab.json, merges.txt) from -4bit-text into its snapshot directory.
+  Qwen4's template has a default system turn (ids start 248045 8678 198 ...), thinking off adds `<think></think>`.
