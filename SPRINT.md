@@ -1,0 +1,45 @@
+# SPRINT — mlx-scala: Qwen4-35B-A3B
+
+Goal: `Qwen4.load(dir)` runs mlx-community/Qwen4-35B-A3B-oQ4e-mtp on a 36 GiB Mac — n-gram table on SSD (20 GiB
+resident) — logits equal to the reference. Then okay-mlx serves it.
+
+Reference (2026-12-04, kept in ~/work/my/okay-desk-private/qwen4/, README there): mlx_vlm 0.7.3 `qwen4_exp`
+(LM Studio's python), prompt "What is 17*23? ..." 37 tokens, greedy: top-8 logits at the last position in
+`ref_logits_ple.json` (token 16: 24.125, 760: 20.625, 3: 17.5), answer `17 × 23 equals 391.`; 22.5 tok/s, 20.4 GiB.
+Source to port: `.../site-packages/mlx_vlm/models/qwen4_exp/{language.py, qsa_kernel.py, ple_storage.py}`.
+Model: ~/.cache/huggingface/hub/models--mlx-community--Qwen4-35B-A3B-oQ4e-mtp (35 GB). NOT `-4bit-text`: it has no
+`block_inject_weight` (another layout, for mlx-lm PR #2140).
+
+Facts found: 40 layers (3 linear : 1 full attention), 256 experts / 8 per token, head_dim 256; hyper-connections
+(hc_count 4: a residual of 4 streams, `attn_/mlp_hyper_connection`, a mixer before layer 0); full-attention layers
+have a QSA indexer (`indexer_*`: budget 2048, compress 4); PLE on the layers `ple_layer_ids`, its n-gram table
+(`ngram_embedding.shards.N`, 128 shards, 4-bit group 32, 16 heads × ~10M rows, row width 128, 160003584 rows);
+`ngram_embedding.weight_scale` is 1.0 (drop); mixed bits per tensor (config `quantization`); MTP head `mtp.*`.
+
+## Steps (each: its own test against the reference, then commit + push)
+1. [ ] Config + weights: parse `qwen4_moe` config (text_config), per-tensor bits/group from `quantization`,
+       load the resident shards (skip PLE shards); a loader test that names every tensor used.
+2. [ ] Tokenizer + chat: `tokenizer.json`/`chat_template.jinja` of the -4bit-text repo for oQ4e (same vocab? check
+       ids: prompt = 37 tokens as in ref_logits.json); our `Tokenizer`/`ChatTemplate` give the same ids.
+3. [ ] Dump per-layer reference activations (python, mlx_vlm): embeddings, after layer 0 / 3 / 39, final logits,
+       into the qwen4 dir — the points the port is compared at.
+4. [ ] Gated residual (hyper-connections): mixer + `attn_`/`mlp_` mix, inject, combine — compare after layer 0.
+5. [ ] Linear attention (Gated DeltaNet) with Qwen4's qk-norm/gates: reuse Qwen35's; compare after layers 0..2.
+6. [ ] MoE block (256 experts, shared expert + gate): reuse Qwen35's; compare after layer 0 (MLP part).
+7. [ ] QSA attention + indexer (full-attention layers 3, 7, ...): by ops first (mask from the indexer's selection),
+       a Metal kernel only if too slow; compare after layer 3.
+8. [ ] PLE + n-gram embedding: row reader over safetensors byte ranges (as ple_storage.py), hashing
+       (splitmix64, layer_multipliers, heads offsets), the short conv; compare after layer 2.
+9. [ ] Whole model: logits at the last prompt position vs `ref_logits_ple.json` (top-8 within bf16 tolerance),
+       greedy answer `17 × 23 equals 391.`; decode with caches (KvCache for QSA, linear states) 
+10. [ ] okay-mlx: `MlxBackend` picks Qwen4 by `model_type`; serve; Claude Code/opencode smoke test; measure tok/s.
+11. [ ] MTP head (`mtp.*`, in the checkpoint), drafts; PrefixCache snapshots with the hyper-connection streams.
+
+Resources: the 35 GB model + python reference must not run together with a big sbt run (36 GiB RAM); one JVM test at
+a time; `sbt test` skips the Qwen4 suite when the model is not in the HF cache.
+
+Rules: lines ≤ 120; no Python in the repo (the reference scripts live in okay-desk-private); commit + push each
+step; log findings below.
+
+## Log
+- 2026-12-04: plan written; reference runs done (see above).
