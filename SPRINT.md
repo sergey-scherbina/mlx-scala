@@ -126,3 +126,13 @@ step; log findings below.
   rest 720 ms (moe 286, linear 169, mlpHyper 131, attnHyper 79). No single culprit; the mask's [n, len] float passes and the
   unfused sdpa (head_dim 256: MLX's fused kernel does not take it) grow with the context. Later: build the mask in fewer passes,
   or a Metal kernel. (A union of picked blocks was NOT faster, measured on a text repeated 5 times — maybe unfair to it.)
+- 2026-12-04: A LIVE OPENCODE SESSION ON QWEN4 (new session, 54k tokens): turns 11–30 s with 90–98 % of the prompt cached, decode 30–34 tok/s;
+  then ONE turn: 54919 tokens, 5628 cached, prefill 326 s (150 tok/s at that depth, while the machine swapped — my test JVMs ran beside).
+  CAUSE of the cache miss: okay-mlx's PrefixCache budget is 1.5 GB (OKAY_MLX_PREFIX_GB, 4 GB without the disk store) and a Qwen4
+  snapshot at 50k tokens is ~1.2 GB (KV of 10 full layers + the indexer's raw keys), one more per tool call → the snapshot the next
+  turn needed was evicted. FIX applied: the service's plist has OKAY_MLX_PREFIX_GB=4 (backup plist.before-prefix-gb). Snapshot size
+  grows with the context: ~24 KB a token (20 KB KV + 2.5 KB index + ...). If it still misses: share buffers between snapshots / cut the
+  number of snapshots per turn (an anchor at every `<tool_call>`).
+  An old gateway bug (not Qwen4): 294× `POST /mcp: ArrayIndexOutOfBoundsException` in serve.log (older than this work); not reproduced
+  by any /mcp request tried; okay-llm Server now prints 8 stack frames (a5d2360), the binary with it installed (…before-stack = the
+  one before): read serve.log when it happens next.
