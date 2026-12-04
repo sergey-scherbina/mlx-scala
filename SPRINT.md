@@ -108,3 +108,10 @@ step; log findings below.
   through the shared gateway 226 tok/s (other clients of the gateway at the same time). A 512-token prefill chunk at 8k
   context: 0.67 s (moe 202 ms, linear 144, attention 134, hypers ~120). Prefix cache: a repeated 9.3k prompt 1.3 s
   (cached 9274); a changed middle of one user message is recomputed (cache points are the message marks).
+- 2026-12-04: OPENCHAMBER/opencode. The models list comes from the okay-mlx desktop app (it REWRITES the `okay-mlx` provider of
+  ~/.config/opencode/opencode.jsonc from its supported-architecture list, so a hand edit is lost): okay-mlx desktop/ now lists
+  qwen4_moe (Catalog, Installation, ModelCache) and caps the context it tells opencode at 262144 (Qwen4's window is 1M).
+  Rebuilt (desktop/build.sh) and installed ~/Applications/okay-mlx.app (old: okay-mlx.app.before-qwen4); OpenChamber's service
+  restarted (opencode reads its config only at start): `api/model` offers mlx-community/Qwen4-35B-A3B-oQ4e-mtp. The `okay-agent`
+  provider (8092) has a hand-added Qwen4 entry (not synced). The -4bit-text repo was deleted (its layout has no
+  block_inject_weight — Qwen4Load cannot open it); the tests use the oQ4e directory's tokenizer files.

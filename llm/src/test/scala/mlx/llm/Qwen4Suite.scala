@@ -48,8 +48,8 @@ class Qwen4Suite extends munit.FunSuite:
   // sentence." as a user turn, thinking off. The oQ4e checkpoint ships a tiktoken tokenizer (Python code); the
   // -4bit-text repository's tokenizer.json and template are the same vocabulary
   test("the chat: the reference's prompt ids, from the -4bit-text repository's tokenizer.json and template") {
-    val text = Models.snapshot("mlx-community/Qwen4-35B-A3B-4bit-text")
-    assume(text.isDefined, "mlx-community/Qwen4-35B-A3B-4bit-text is not in the HuggingFace cache")
+    val text = Models.snapshot("mlx-community/Qwen4-35B-A3B-oQ4e-mtp")
+    assume(text.isDefined, "mlx-community/Qwen4-35B-A3B-oQ4e-mtp is not in the HuggingFace cache")
     val chat = Chat.load(text.get)
     val ids = chat.ask("What is 17*23? Answer in one sentence.", Map("enable_thinking" -> false)).toVector
     assertEquals(ids, QWEN4_PROMPT)
@@ -125,7 +125,7 @@ class Qwen4Suite extends munit.FunSuite:
 
   test("greedy: the reference's answer, token by token (prefill, then one token a step with the states)") {
     need()
-    val text = Models.snapshot("mlx-community/Qwen4-35B-A3B-4bit-text")
+    val text = Models.snapshot("mlx-community/Qwen4-35B-A3B-oQ4e-mtp")
     assume(text.isDefined, "the -4bit-text repository's tokenizer")
     val chat = Chat.load(text.get)
     given mlx.Scope = new mlx.Scope
@@ -259,7 +259,7 @@ class Qwen4Suite extends munit.FunSuite:
     println(s"  Generate.greedy: $tokens")
     // the session feeds the prompt another way than `logits` does: the rounding differs, and here the third word is
     // mlx_vlm's ("×": "17 × 23 equals 391.") where the direct path took "multiplied by"
-    val text = Models.snapshot("mlx-community/Qwen4-35B-A3B-4bit-text")
+    val text = Models.snapshot("mlx-community/Qwen4-35B-A3B-oQ4e-mtp")
     assume(text.isDefined, "the -4bit-text repository's tokenizer")
     val said = Chat.load(text.get).tokenizer.decode(tokens)
     println(s"  said: $said")
