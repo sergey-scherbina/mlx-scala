@@ -21,7 +21,7 @@ have a QSA indexer (`indexer_*`: budget 2048, compress 4); PLE on the layers `pl
        load the resident shards (skip PLE shards); a loader test that names every tensor used.
 2. [ ] Tokenizer + chat: `tokenizer.json`/`chat_template.jinja` of the -4bit-text repo for oQ4e (same vocab? check
        ids: prompt = 37 tokens as in ref_logits.json); our `Tokenizer`/`ChatTemplate` give the same ids.
-3. [ ] Dump per-layer reference activations (python, mlx_vlm): embeddings, after layer 0 / 3 / 39, final logits,
+3. [x] Dump per-layer reference activations (python, mlx_vlm): embeddings, after layer 0 / 3 / 39, final logits,
        into the qwen4 dir — the points the port is compared at.
 4. [ ] Gated residual (hyper-connections): mixer + `attn_`/`mlp_` mix, inject, combine — compare after layer 0.
 5. [ ] Linear attention (Gated DeltaNet) with Qwen4's qk-norm/gates: reuse Qwen35's; compare after layers 0..2.
@@ -43,3 +43,7 @@ step; log findings below.
 
 ## Log
 - 2026-12-04: plan written; reference runs done (see above).
+- 2026-12-04: step 3 done: ~/work/my/okay-desk-private/qwen4/layers.safetensors (dump.py): `embed` [1,37,2048], 
+  `layer{0,1,2,3,4,7,20,39}` [1,37,8192] (4 streams × 2048, bf16→f32), `mixed` [1,37,2048], `logits_last` [1,248320].
+  Forward: embed → tile ×4 → 40 × (ple? + attn_hc → branch → inject; mlp_hc → moe → inject) → mixer → lm_head
+  (no final norm; the mixer's hc_norm is it). RMSNorm weights are centred: y·(1+w); hc_norm is grouped by 2048.
