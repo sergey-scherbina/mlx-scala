@@ -115,3 +115,14 @@ step; log findings below.
   restarted (opencode reads its config only at start): `api/model` offers mlx-community/Qwen4-35B-A3B-oQ4e-mtp. The `okay-agent`
   provider (8092) has a hand-added Qwen4 entry (not synced). The -4bit-text repo was deleted (its layout has no
   block_inject_weight — Qwen4Load cannot open it); the tests use the oQ4e directory's tokenizer files.
+- 2026-12-04: PREFILL AT DEPTH, measured (quiet machine): 12k 326–380 tok/s; 24k 741 tok/s; 64k 303 tok/s (a cold 80k prompt ~4.5 min,
+  once: the prefix cache then holds it). Tried: attention over the UNION of the chunk's picked blocks (gathered keys, a small
+  mask) instead of the whole context under a mask — masks identical on every chunk checked, but NOT faster (496 vs 741 tok/s at 24k,
+  280 vs 303 at 64k: the per-layer host wait + the block scores' argpartition dominate, not the number of keys) — dropped.
+  Where the time goes at depth is not yet known (candidates: `blockScores` over B = L/4 blocks, argpartition [n, B], the mask
+  building, the unfused sdpa for head_dim 256). A fused sparse kernel (as mlx_vlm's qsa_kernel.py) is the real fix.
+  The user's first OpenChamber session on Qwen4 was an 80k-token one switched from Qwen3.6: >4.5 min to the first token.
+- 2026-12-04: a 512-token chunk at 40k depth: 1763 ms = 290 tok/s; attention 889 ms (idx mask 324, sdpa 510, idx scores 58), the
+  rest 720 ms (moe 286, linear 169, mlpHyper 131, attnHyper 79). No single culprit; the mask's [n, len] float passes and the
+  unfused sdpa (head_dim 256: MLX's fused kernel does not take it) grow with the context. Later: build the mask in fewer passes,
+  or a Metal kernel. (A union of picked blocks was NOT faster, measured on a text repeated 5 times — maybe unfair to it.)

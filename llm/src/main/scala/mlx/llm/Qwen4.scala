@@ -588,7 +588,7 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
     val ratio = indexerCompress
     val topk = indexerBudget / ratio
     val complete = len / ratio
-    val scores0 = blockScores(l, x, idx, offset)
+    val scores0 = stage("idx scores")(blockScores(l, x, idx, offset))
     // each query's complete blocks, and where its causal past ends — on the host
     val ends = Array.tabulate(n)(j => offset + j + 1)
     val completes = ends.map(_ / ratio)
@@ -644,7 +644,9 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
         val at = stage("positions")(decodePositions(l, x, idx, offset))
         val (kSel, vSel) = stage("gather")((take(keys, at, 2), take(values, at, 2)))
         stage("sdpa")(Mlx.attention(qs, kSel, vSel, scale, causal = false))
-      else Mlx.attentionMasked(qs, keys, values, scale, sparseMask(l, x, idx, offset))
+      else
+        val mask = stage("idx mask")(sparseMask(l, x, idx, offset))
+        stage("sdpa")(Mlx.attentionMasked(qs, keys, values, scale, mask))
     l.o(multiply(reshape(transpose(a, 0, 2, 1, 3), 1, n, heads * headDim), sigmoid(gate)))
 
   /** the streams [1, n, hc·H] of ids [1, n]: the embedding, tiled */

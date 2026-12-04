@@ -329,7 +329,7 @@ class Qwen4Suite extends munit.FunSuite:
       println(f"  $name%-13s max |Δ| $mx%.5f  mean |Δ| $mean%.6f  mean |ref| $scale%.5f  relative ${mean / scale}%.5f")
   }
 
-  test("where a prefill chunk's time goes (printed): a 512-token chunk at the end of 8192 tokens of the long prompt") {
+  test("where a prefill chunk's time goes (printed): a 512-token chunk at the end of Q4_DEPTH tokens (default 8192)") {
     need()
     val f = java.nio.file.Path.of(sys.props("user.home"), "work", "my", "okay-desk-private", "qwen4", "long_ref.json")
     assume(java.nio.file.Files.exists(f), "no long_ref.json")
@@ -337,12 +337,31 @@ class Qwen4Suite extends munit.FunSuite:
     given mlx.Scope = new mlx.Scope
     mlx.Mlx.setCacheLimit(1000000000L)
     val state = model.newState()
-    model.logits(all.take(8192 - 512), state).eval()
+    val depth = sys.env.get("Q4_DEPTH").map(_.toInt).getOrElse(8192)
+    val deep = Array.tabulate(depth)(i => all(i % all.length))
+    model.logits(deep.take(depth - 512), state).eval()
     Qwen4.spent.clear()
     Qwen4.profile = true
     val t = System.nanoTime()
-    model.logits(all.slice(8192 - 512, 8192), state).eval()
+    model.logits(deep.slice(depth - 512, depth), state).eval()
     Qwen4.profile = false
     println(f"  chunk of 512: ${(System.nanoTime() - t) / 1e6}%.0f ms = ${512 / ((System.nanoTime() - t) / 1e9)}%.0f tok/s; stages (ms): " +
       Qwen4.spent.map((k, v) => f"$k ${v / 1e6}%.0f").mkString(", "))
+  }
+
+  test("prefill speed at depth (printed): Q4_DEPTH tokens (default 24000)") {
+    need()
+    val f = java.nio.file.Path.of(sys.props("user.home"), "work", "my", "okay-desk-private", "qwen4", "long_ref.json")
+    assume(java.nio.file.Files.exists(f), "no long_ref.json")
+    val base = Json.fromText(java.nio.file.Files.readString(f))("ids").list.map(_.int).toArray
+    val n = sys.env.get("Q4_DEPTH").map(_.toInt).getOrElse(24000)
+    val ids = Array.tabulate(n)(i => base(i % base.length))
+    given mlx.Scope = new mlx.Scope
+    mlx.Mlx.setCacheLimit(1000000000L)
+    val st = model.newState()
+    val t = System.nanoTime()
+    model.logits(ids, st).eval()
+    val s = (System.nanoTime() - t) / 1e9
+    st.close()
+    println(f"  prefill $n tokens: $s%.1f s = ${n / s}%.0f tok/s")
   }
