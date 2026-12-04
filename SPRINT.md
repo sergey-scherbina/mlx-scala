@@ -64,3 +64,10 @@ step; log findings below.
   routers, q/k normalisation in bf16 as Qwen4's `_normalize_qk`, mean in float32) — per-op dumps of layer 0;
   (b) SPEED: 185 s for load + 37-token prefill + 13 decode steps — about 10 s a token, something pathological;
   (c) the sparse selection past 2048 tokens (indexer); (d) okay-mlx; (e) MTP.
+- 2026-12-04: SPEED = MEMORY. With the okay-mlx gateway (LaunchAgent, 12.7 GB footprint: a model loaded) running beside,
+  Qwen4 (20 GB) swapped: 9 s a step (mapped weights) / 140 s (read into memory). With the gateway stopped and the weights
+  read into memory (NOT mapped: `Qwen4Load` default = SafeTensors.mappedByDefault): decode 27–30 ms a token = ~35 tok/s
+  (mlx_vlm reference 22.5), 37-token prefill 8.4 s (cold: kernels, first touches — measure on long prompts).
+  MoE is ~65 % of a step. The n-gram rows are read from the files by byte ranges (a mapped `take` read a whole 100 MB
+  shard). RUN Qwen4 ONLY WITH THE GATEWAY STOPPED: `launchctl bootout gui/$(id -u)/io.github.okay-effects.okay-mlx`
+  / `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/io.github.okay-effects.okay-mlx.plist`.

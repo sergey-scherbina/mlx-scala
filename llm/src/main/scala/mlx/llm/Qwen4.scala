@@ -163,6 +163,9 @@ object NGram:
     }
 
 object Qwen4:
+  /** the time of each stage of a layer, summed (nanoseconds), with a wait after each: `profile` on */
+  @volatile var profile = false
+  val spent = scala.collection.mutable.LinkedHashMap.empty[String, Long]
   /** whether a checkpoint is Qwen4's: its model_type */
   def is(dir: Path): Boolean =
     val f = dir.resolve("config.json")
@@ -183,7 +186,8 @@ final class Qwen4State(val caches: Vector[LinearState | KvCache], val ple: Map[I
  * stream of `hcCount` copies mixed by hyper-connections, a layer = (attention or linear) then the experts, each
  * behind its own mixing; after the last layer a mixer, no final norm. What is not here yet: the full attention
  * (indexer), the PLE */
-final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Arr], own: Scope):
+final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Arr], own: Scope,
+    tableFiles: Map[String, SafeTensors.Located]):
   import config.*
   import Qwen4Names.P
   private def w(name: String): Arr = weights.getOrElse(name, sys.error(s"no weight $name"))
@@ -294,25 +298,41 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
     private val shardRows =
       val total = NGram.heads(config, index)._1.sum
       (total + vocabDivisor - 1) / vocabDivisor * vocabDivisor / ngramShards
-    private val tables: Vector[(Arr, Arr, Arr)] = Vector.tabulate(ngramShards) { s =>
-      val t = s"$p.ple_embedding.ngram_embedding.shards.$s"
-      (w(s"$t.weight"), w(s"$t.scales"), w(s"$t.biases"))
-    }
-    private val (tg, tb) = quantized(s"$p.ple_embedding.ngram_embedding.shards.0")
-
-    /** the rows [m] of the table, dequantized [m, rowWidth] — each shard's rows read from its mapped file */
-    private def lookup(rows: Array[Long])(using Scope): Arr =
-      val byShard = rows.indices.groupBy(j => (rows(j) / shardRows).toInt).toVector.sortBy(_._1)
-      val order = byShard.flatMap(_._2).toArray
-      val parts = byShard.map { (s, js) =>
-        val at = ints(js.map(j => (rows(j) % shardRows).toInt).toArray, js.length)
-        val (wt, sc, bi) = tables(s)
-        dequantize(take(wt, at, 0), take(sc, at, 0), take(bi, at, 0), tg, tb)
+    private val tables: Vector[(SafeTensors.Located, SafeTensors.Located, SafeTensors.Located)] =
+      Vector.tabulate(ngramShards) { s =>
+        val t = s"$p.ple_embedding.ngram_embedding.shards.$s"
+        (tableFiles(s"$t.weight"), tableFiles(s"$t.scales"), tableFiles(s"$t.biases"))
       }
-      val sortedRows = if parts.length == 1 then parts.head else concatenate(parts, 0)
-      val back = Array.ofDim[Int](order.length)
-      for (j, k) <- order.zipWithIndex do back(j) = k
-      take(sortedRows, ints(back, back.length), 0)
+    private val (tg, _) = quantized(s"$p.ple_embedding.ngram_embedding.shards.0")
+    private val channels = scala.collection.mutable.HashMap.empty[java.nio.file.Path, java.nio.channels.FileChannel]
+    private def channel(f: java.nio.file.Path) = channels.synchronized(channels.getOrElseUpdate(f,
+      java.nio.channels.FileChannel.open(f, java.nio.file.StandardOpenOption.READ)))
+    private def read(t: SafeTensors.Located, row: Long, bytes: Int): java.nio.ByteBuffer =
+      val b = java.nio.ByteBuffer.allocate(bytes).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+      val ch = channel(t.path)
+      var at = t.offset + row * bytes
+      while b.hasRemaining do { val r = ch.read(b, at); require(r > 0, "short read"); at += r }
+      b.flip()
+      b
+
+    /** the rows [m] of the table as [m, rowWidth] bf16 — ONLY those rows read from the file (a mapped array would
+     * be read whole: 100 MB a shard), 4-bit affine dequantized on the host: q · scale + bias a group of `tg` */
+    private def lookup(rows: Array[Long])(using Scope): Arr =
+      val out = Array.ofDim[Float](rows.length * rowWidth)
+      val groups = rowWidth / tg
+      for (r, j) <- rows.zipWithIndex do
+        val (wt, sc, bi) = tables((r / shardRows).toInt)
+        val local = r % shardRows
+        val words = read(wt, local, rowWidth / 8 * 4).asIntBuffer
+        val scales = read(sc, local, groups * 2).asShortBuffer
+        val biases = read(bi, local, groups * 2).asShortBuffer
+        for k <- 0 until rowWidth do
+          val q = (words.get(k / 8) >>> (4 * (k % 8))) & 0xF
+          val g = k / tg
+          val scale = java.lang.Float.intBitsToFloat(scales.get(g) << 16)
+          val bias = java.lang.Float.intBitsToFloat(biases.get(g) << 16)
+          out(j * rowWidth + k) = q * scale + bias
+      astype(floats(out, rows.length, rowWidth), Dtype.BFloat16)
 
     def apply(x: Arr, ids: Array[Int], st: PleState)(using Scope): Arr =
       val n = x.dim(1)
@@ -433,13 +453,25 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
   def layer(i: Int, x0: Arr, state: Qwen4State, ids: Array[Int])(using Scope): Arr =
     val l = blocks(i)
     val x = ples.get(i).fold(x0)(p => add(x0, p(x0, ids, state.ple(i))))
-    val (mixed, gate) = l.attnHyper(x)
-    val branch = state.caches(i) match
+    def stage[T](name: String)(f: => T): T =
+      if !Qwen4.profile then f
+      else
+        val t = System.nanoTime()
+        val r = f
+        r match
+          case a: Arr => a.eval()
+          case (a: Arr, b) => a.eval(); b match { case g: Arr => g.eval(); case _ => () }
+          case _ => ()
+        Qwen4.spent.synchronized(Qwen4.spent(name) = Qwen4.spent.getOrElse(name, 0L) + System.nanoTime() - t)
+        r
+    val (mixed, gate) = stage("attnHyper")(l.attnHyper(x))
+    val branch = stage(if l.linear then "linear" else "attention")(state.caches(i) match
       case s: LinearState => linearAttention(l, mixed, s)
-      case c: KvCache => attention(l, mixed, c)
-    val a = back(x, branch, gate.nn)
-    val (mixed2, gate2) = l.mlpHyper(a)
-    back(a, moe(l, mixed2), gate2.nn)
+      case c: KvCache => attention(l, mixed, c))
+    val a = stage("back1")(back(x, branch, gate.nn))
+    val (mixed2, gate2) = stage("mlpHyper")(l.mlpHyper(a))
+    val m = stage("moe")(moe(l, mixed2))
+    stage("back2")(back(a, m, gate2.nn))
 
   /** a fresh state: nothing fed yet (the PLE's history all eos) */
   def newState(): Qwen4State = Qwen4State(
@@ -467,16 +499,18 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
 
 object Qwen4Load:
   /** the weights of the trunk, mapped: the n-gram tables, the vision tower and the MTP head left unread */
-  def apply(dir: Path, mapped: Boolean = true): Qwen4 =
+  def apply(dir: Path, mapped: Boolean = SafeTensors.mappedByDefault): Qwen4 =
     Mlx.init()
     val config = Qwen4Config(Json.fromText(Files.readString(dir.resolve("config.json"))))
     val own = new Scope
     given Scope = own
     val want = Qwen4Names.trunk(config).toSet
     val all = SafeTensors.shards(dir).flatMap(SafeTensors.load(_, mapped, SafeTensors.alignInPlace)).toMap
-    val tables = Qwen4Names.tables(config).toSet
-    val (trunk, rest) = all.partition((k, _) => want(k) || tables(k))
+    val (trunk, rest) = all.partition((k, _) => want(k))
     rest.values.foreach(own.release)
-    // the tables stay mapped, unread: their rows are read as a prompt asks
-    evalAll(trunk.filter((k, _) => !tables(k)).values.toSeq)
-    Qwen4(config, trunk, own)
+    evalAll(trunk.values.toSeq)
+    // the n-gram tables: where their bytes are in the files — their rows are read as a prompt asks
+    val tables = Qwen4Names.tables(config).toSet
+    val located = SafeTensors.shards(dir).flatMap(SafeTensors.locate(_, SafeTensors.alignInPlace)).toMap
+      .filter((k, _) => tables(k))
+    Qwen4(config, trunk, own, located)

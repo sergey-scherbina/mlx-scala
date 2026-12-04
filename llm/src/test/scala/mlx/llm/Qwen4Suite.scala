@@ -131,17 +131,46 @@ class Qwen4Suite extends munit.FunSuite:
     given mlx.Scope = new mlx.Scope
     val state = model.newState()
     val out = Vector.newBuilder[Int]
+    val t0 = System.nanoTime()
     var logits = model.logits(QWEN4_PROMPT.toArray, state)
+    val first = mlx.Mlx.argmax(logits, -1).toInts.head
+    println(f"  prefill ${QWEN4_PROMPT.length} tokens: ${(System.nanoTime() - t0) / 1e9}%.2f s")
     var more = true
+    var pending = Option(first)
     while more && out.result().length < 30 do
-      val next = mlx.Mlx.argmax(logits, -1).toInts.head
+      val next = pending.getOrElse(mlx.Mlx.argmax(logits, -1).toInts.head)
+      pending = None
       out += next
       more = !chat.stops.contains(next)
-      if more then logits = model.logits(Array(next), state)
+      if more then
+        val t = System.nanoTime()
+        logits = model.logits(Array(next), state)
+        logits.eval()
+        println(f"  step: ${(System.nanoTime() - t) / 1e9}%.3f s")
     val ids = out.result()
     val answer = chat.tokenizer.decode(ids)
     println(s"  ours: ${answer.replace("\n", "\\n")}  $ids")
     // mlx_vlm's: "17 × 23 equals 391." — ours drifts a little (bf16, SPRINT.md) and takes "multiplied by" at the
     // third token, a near tie; the answer is the same
     assert(answer.startsWith("17 ") && answer.contains("391") && answer.endsWith("<|im_end|>"), answer)
+  }
+
+  test("where a decode step's time goes (printed): per layer, one token after the prompt") {
+    need()
+    given mlx.Scope = new mlx.Scope
+    val state = model.newState()
+    model.logits(QWEN4_PROMPT.toArray, state).eval()
+    val id = Array(16)
+    var h = model.embedStreams(mlx.Mlx.ints(id, 1, 1)).eval()
+    Qwen4.profile = true
+    val times = (0 until 40).map { i =>
+      val t = System.nanoTime()
+      h = model.layer(i, h, state, id).eval()
+      (i, (System.nanoTime() - t) / 1e6)
+    }
+    println("  per layer (ms): " + times.map((i, ms) => f"$i:$ms%.0f").mkString(" "))
+    println(f"  linear mean ${times.filter(t => (t._1 + 1) % 4 != 0).map(_._2).sum / 30}%.0f ms, " +
+      f"full mean ${times.filter(t => (t._1 + 1) % 4 == 0).map(_._2).sum / 10}%.0f ms, total ${times.map(_._2).sum}%.0f ms")
+    Qwen4.profile = false
+    println("  stages (ms, 40 layers): " + Qwen4.spent.map((k, v) => f"$k ${v / 1e6}%.0f").mkString(", "))
   }
