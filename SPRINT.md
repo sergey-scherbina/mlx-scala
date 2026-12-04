@@ -17,7 +17,7 @@ have a QSA indexer (`indexer_*`: budget 2048, compress 4); PLE on the layers `pl
 `ngram_embedding.weight_scale` is 1.0 (drop); mixed bits per tensor (config `quantization`); MTP head `mtp.*`.
 
 ## Steps (each: its own test against the reference, then commit + push)
-1. [ ] Config + weights: parse `qwen4_moe` config (text_config), per-tensor bits/group from `quantization`,
+1. [~] Config + weights (config + names DONE, Qwen4Suite: names equal the checkpoint's both ways; loader next): parse `qwen4_moe` config (text_config), per-tensor bits/group from `quantization`,
        load the resident shards (skip PLE shards); a loader test that names every tensor used.
 2. [ ] Tokenizer + chat: `tokenizer.json`/`chat_template.jinja` of the -4bit-text repo for oQ4e (same vocab? check
        ids: prompt = 37 tokens as in ref_logits.json); our `Tokenizer`/`ChatTemplate` give the same ids.
