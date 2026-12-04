@@ -133,6 +133,7 @@ void* okm_exp(void* a) { RET(mlx_exp(&r, A(a), S)); }
 void* okm_negative(void* a) { RET(mlx_negative(&r, A(a), S)); }
 void* okm_log(void* a) { RET(mlx_log(&r, A(a), S)); }
 void* okm_sqrt(void* a) { RET(mlx_sqrt(&r, A(a), S)); }
+void* okm_rsqrt(void* a) { RET(mlx_rsqrt(&r, A(a), S)); }
 void* okm_logsumexp(void* a, int axis, int keepdims) { RET(mlx_logsumexp_axis(&r, A(a), axis, keepdims != 0, S)); }
 void* okm_logaddexp(void* a, void* b) { RET(mlx_logaddexp(&r, A(a), A(b), S)); }
 void* okm_contiguous(void* a) { RET(mlx_contiguous(&r, A(a), false, S)); }

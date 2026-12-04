@@ -143,6 +143,7 @@ object Mlx:
   def exp(a: Arr)(using s: Scope): Arr = s.own(Okm.exp(a.h))
   def log(a: Arr)(using s: Scope): Arr = s.own(Okm.log(a.h))
   def sqrt(a: Arr)(using s: Scope): Arr = s.own(Okm.sqrt(a.h))
+  def rsqrt(a: Arr)(using s: Scope): Arr = s.own(Okm.rsqrt(a.h))
   def logsumexp(a: Arr, axis: Int, keepdims: Boolean = false)(using s: Scope): Arr =
     s.own(Okm.logsumexp(a.h, axis, keepdims))
   def negative(a: Arr)(using s: Scope): Arr = s.own(Okm.negative(a.h))

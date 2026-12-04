@@ -93,3 +93,12 @@ step; log findings below.
   TO DEPLOY (not done: it replaces the running service's binary): `sbt mlxNative/publishLocal llmNative/publishLocal` here,
   then okay-mlx `appNative` link + install over ~/.okay-mlx/bin/okay-mlx; set MLX_MODEL / the desktop app's model to
   mlx-community/Qwen4-35B-A3B-oQ4e-mtp; stop other big models first (20 GB + a 36 GB machine).
+- 2026-12-04: THE DRIFT IS NOT A BUG. Per-op probes on mlx_vlm's own inputs (dump_ops.py → layer0_ops.safetensors, `probe0`):
+  the router's gates are exactly equal; attn hyper 0.03 %; the largest: linear 0.27 %, experts 0.8 %, shared expert 0.5 %.
+  A plain 8-bit g128 `shared_expert.gate_proj` on the SAME input: ours is 0.15 % from the true value (float32 from the
+  dequantized weights), mlx_vlm's (LM Studio's MLX 0.32.3) 0.32 % — ours is nearer. Two bf16 implementations diverge
+  (12 % by layer 39), the answers agree. Feeding one token at a time does not help (its prefill is row-wise).
+  Qwen4's own q/k L2 normalisation in the GDN (x·rsqrt(Σx²+1e-6) in bf16: `Mlx.rsqrt`, `okm_rsqrt`) cut linear 0.42 → 0.27 %
+  and made Generate.greedy say mlx_vlm's "17 × 23 equals 391.". Whole Qwen4Suite: 13 tests green; 12k prompt: prefill 326 tok/s,
+  decode 22 tok/s (shared machine). INSTALLED: ~/.okay-mlx/bin/okay-mlx = the native build with Qwen4 (the old one
+  kept as okay-mlx.before-qwen4); a request naming mlx-community/Qwen4-35B-A3B-oQ4e-mtp switches to it (loads in ~20 s).

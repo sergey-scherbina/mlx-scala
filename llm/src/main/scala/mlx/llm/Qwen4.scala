@@ -503,9 +503,10 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
     val conv = silu(conv1d(input, l.conv, groups = convDim))
     def part(from: Int, to: Int, h: Int, d: Int) = reshape(slice(conv, Seq(0, 0, from), Seq(1, n, to)), 1, n, h, d)
     val (invSq, invOne) = scales(dt)
-    def scaled(t: Arr, c: Arr) = multiply(rmsNorm(t, Mlx.none, 1e-6f * inv * inv), c)
-    val q = scaled(part(0, keyDim, linearKeyHeads, linearKeyDim), invSq)
-    val k = scaled(part(keyDim, 2 * keyDim, linearKeyHeads, linearKeyDim), invOne)
+    // Qwen4's own normalisation, in the array's type as written: x · rsqrt(Σx² + 1e-6) (L2), the query scaled by d^-1/2
+    def l2(t: Arr) = multiply(t, rsqrt(add(sum(multiply(t, t), -1, keepdims = true), astype(scalar(1e-6f), t.dtype))))
+    val q = multiply(l2(part(0, keyDim, linearKeyHeads, linearKeyDim)), invOne)
+    val k = l2(part(keyDim, 2 * keyDim, linearKeyHeads, linearKeyDim))
     val v = part(2 * keyDim, convDim, linearValueHeads, linearValueDim)
     val state = if st.state == null then zeros(Seq(1, linearValueHeads, linearValueDim, linearKeyDim), Dtype.Float32)
       else st.state.nn
@@ -663,6 +664,41 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
     val (mixed2, gate2) = stage("mlpHyper")(l.mlpHyper(a))
     val m = stage("moe")(moe(l, mixed2))
     stage("back2")(back(a, m, gate2.nn))
+
+  /** the shared expert's gate projection of layer 0 in float32 from the dequantized weights: the true value */
+  private def exactSharedGate(x: Arr)(using Scope): Arr =
+    val pre = s"${P}layers.0.mlp.shared_expert.gate_proj"
+    val (gs, b) = quantized(pre)
+    val wd = astype(dequantize(w(s"$pre.weight"), w(s"$pre.scales"), w(s"$pre.biases"), gs, b), Dtype.Float32)
+    matmul(astype(x, Dtype.Float32), transpose(wd, 1, 0))
+
+  /** layer 0's pieces, each on the REFERENCE's own input (mlx_vlm's, dump_ops.py): where our numbers leave its */
+  private[llm] def probe0(ref: Map[String, Arr])(using Scope): Vector[(String, Arr)] =
+    val l = blocks(0)
+    def bf(a: Arr) = astype(a, Dtype.BFloat16)
+    val (m1, g1) = l.attnHyper(bf(ref("streams_in")))
+    val lin = linearAttention(l, bf(ref("attn_mixed")), LinearState())
+    val (m2, g2) = l.mlpHyper(bf(ref("after_attn")))
+    val mo = moe(l, bf(ref("mlp_mixed")))
+    val gates = softmax(matmul(bf(ref("mlp_mixed")), transpose(l.router, 1, 0)), -1)
+    // the experts' and the shared expert's parts: the routing as ours (the gates equal the reference's)
+    val x = bf(ref("mlp_mixed"))
+    val n = x.dim(1)
+    val k = expertsPerToken
+    val inds = slice(argpartition(gates, experts - k, -1), Seq(0, 0, experts - k), Seq(1, n, experts))
+    def at(t: (Arr, Arr, Arr, Int, Int), u: Arr, idx: Arr) = gatherQmm(u, t._1, t._2, t._3, idx, transpose = true, t._4, t._5, true)
+    val flat = reshape(inds, n * k)
+    val order = argsort(flat, 0)
+    val inverse = argsort(order, 0)
+    val rows = take(reshape(expandDims(expandDims(x, -2), -2), n, 1, hidden), floorDivide(order, astype(int(k), order.dtype)), 0)
+    val sortedIdx = take(flat, order, 0)
+    val y = squeeze(reshape(take(at(l.experts._3, swiglu(at(l.experts._1, rows, sortedIdx), at(l.experts._2, rows, sortedIdx)),
+      sortedIdx), inverse, 0), 1, n, k, 1, hidden), -2)
+    val sh = l.sharedDown(swiglu(l.sharedGate(x), l.sharedUp(x)))
+    Vector("attn_mixed" -> m1, "attn_gate" -> g1.nn, "linear_out" -> lin, "mlp_mixed" -> m2, "mlp_gate" -> g2.nn,
+      "moe_out" -> mo, "router_gates" -> gates, "experts_y" -> y, "shared_y" -> sh,
+      "shared_scaled" -> multiply(sigmoid(l.sharedRouter(x)), sh), "sh_gate" -> l.sharedGate(x),
+      "sh_up" -> l.sharedUp(x), "sh_gate_exact" -> exactSharedGate(x), "sh_act" -> swiglu(l.sharedGate(x), l.sharedUp(x)), "sh_down" -> sh)
 
   /** a fresh state: nothing fed yet (the PLE's history all eos) */
   def newState(): Qwen4State = Qwen4State(

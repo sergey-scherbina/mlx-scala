@@ -61,6 +61,7 @@ private object C:
   def okm_negative(a: Long): Long = extern
   def okm_log(a: Long): Long = extern
   def okm_sqrt(a: Long): Long = extern
+  def okm_rsqrt(a: Long): Long = extern
   def okm_logsumexp(a: Long, axis: CInt, keepdims: CInt): Long = extern
   def okm_logaddexp(a: Long, b: Long): Long = extern
   def okm_contiguous(a: Long): Long = extern
@@ -223,6 +224,7 @@ private[mlx] object Okm:
   def negative(a: Long): Long = C.okm_negative(a)
   def log(a: Long): Long = C.okm_log(a)
   def sqrt(a: Long): Long = C.okm_sqrt(a)
+  def rsqrt(a: Long): Long = C.okm_rsqrt(a)
   def logsumexp(a: Long, axis: Int, keepdims: Boolean): Long = C.okm_logsumexp(a, axis, if keepdims then 1 else 0)
   def logaddexp(a: Long, b: Long): Long = C.okm_logaddexp(a, b)
   def contiguous(a: Long): Long = C.okm_contiguous(a)

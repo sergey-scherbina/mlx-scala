@@ -289,3 +289,42 @@ class Qwen4Suite extends munit.FunSuite:
     val again = m.logitsAll(feed, restored).toFloats
     assertEquals(again.toVector, before.toVector)
   }
+
+  test("the drift is the kernels' (printed): fed one token at a time, layers 0..2 are closer to mlx_vlm's (whose prefill runs each row alone)") {
+    need()
+    assume(reference.isDefined, "no layers.safetensors")
+    val ref = reference.get
+    given mlx.Scope = new mlx.Scope
+    val ids = QWEN4_PROMPT.toArray
+    val state = model.newState()
+    val rows = ids.indices.map { t =>
+      var h = model.embedStreams(mlx.Mlx.ints(Array(ids(t)), 1, 1))
+      val outs = (0 until 3).map { i =>
+        h = model.layer(i, h, state, Array(ids(t)))
+        h.eval()
+        mlx.Mlx.astype(h, mlx.Dtype.Float32)
+      }
+      outs
+    }
+    for i <- 0 until 3 do
+      val joined = mlx.Mlx.concatenate(rows.map(_(i)), 1)
+      val (mx, mean, scale) = distance(joined, ref(s"layer$i"))
+      println(f"  layer $i one token at a time: max |Δ| $mx%.4f  relative ${mean / scale}%.5f")
+  }
+
+  test("layer 0 piece by piece, each on mlx_vlm's own input (printed): where the numbers leave its") {
+    need()
+    val f = java.nio.file.Path.of(sys.props("user.home"), "work", "my", "okay-desk-private", "qwen4", "layer0_ops.safetensors")
+    assume(java.nio.file.Files.exists(f), "no layer0_ops.safetensors (dump_ops.py)")
+    given mlx.Scope = new mlx.Scope
+    val ref = mlx.Mlx.loadSafetensors(f.toString)
+    val pieces = model.probe0(ref).toMap
+    // which is nearer the true value (float32 from the dequantized weights): ours, or mlx_vlm's?
+    val truth = pieces("sh_gate_exact")
+    val (_, ours, s0) = distance(mlx.Mlx.astype(pieces("sh_gate"), mlx.Dtype.Float32), truth)
+    val (_, theirs, _) = distance(ref("sh_gate"), truth)
+    println(f"  sh_gate against the exact value: ours ${ours / s0}%.5f, mlx_vlm's ${theirs / s0}%.5f (relative mean error)")
+    for (name, got) <- pieces if ref.contains(name) do
+      val (mx, mean, scale) = distance(mlx.Mlx.astype(got, mlx.Dtype.Float32), ref(name))
+      println(f"  $name%-13s max |Δ| $mx%.5f  mean |Δ| $mean%.6f  mean |ref| $scale%.5f  relative ${mean / scale}%.5f")
+  }

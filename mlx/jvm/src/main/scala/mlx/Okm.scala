@@ -82,6 +82,7 @@ private[mlx] object Okm:
   private val hNegative = fn("okm_negative", J, J)
   private val hLog = fn("okm_log", J, J)
   private val hSqrt = fn("okm_sqrt", J, J)
+  private val hRsqrt = fn("okm_rsqrt", J, J)
   private val hLogsumexp = fn("okm_logsumexp", J, J, I, I)
   private val hLogaddexp = fn("okm_logaddexp", J, J, J)
   private val hContiguous = fn("okm_contiguous", J, J)
@@ -275,6 +276,7 @@ private[mlx] object Okm:
   def negative(a: Long): Long = hNegative.invokeExact(a)
   def log(a: Long): Long = hLog.invokeExact(a)
   def sqrt(a: Long): Long = hSqrt.invokeExact(a)
+  def rsqrt(a: Long): Long = hRsqrt.invokeExact(a)
   def logsumexp(a: Long, axis: Int, keepdims: Boolean): Long =
     hLogsumexp.invokeExact(a, axis, if keepdims then 1 else 0)
   def logaddexp(a: Long, b: Long): Long = hLogaddexp.invokeExact(a, b)
