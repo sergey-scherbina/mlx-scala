@@ -1,6 +1,7 @@
 package mlx.llm
 
 import java.nio.file.{Files, Paths}
+import okay.effects.json.Json
 
 /** QWEN4'S DRAFT LAYER (`mtp.*`) on the real model: a greedy answer with drafts must equal the plain one token for
  * token, and the drafts taken (of those made) and the speeds are printed.
@@ -100,3 +101,33 @@ import java.nio.file.{Files, Paths}
   println(s"top token: live ${top(live0)}, dense ${top(back0)}, 8-bit ${top(back8)}")
   println(s"greedy 80 tokens from the restored state: 8-bit equals dense for ${generated(0).zip(generated(8)).takeWhile((a, b) => a == b).length}")
   model.close()
+
+/** the prefix cache on Qwen4: the same long system prompt twice, the second turn's cached tokens (bits as given) */
+@main def qwen4CacheHit(bits: Int, drafts: Int): Unit =
+  import mlx.*
+  Qwen4.kvSnapBits = bits
+  val dir = Models.snapshot("mlx-community/Qwen4-35B-A3B-oQ4e-mtp").get
+  val model = Model.load(dir)
+  val chat = Chat.load(dir)
+  val system = Json.obj("role" -> Json.Str("system"), "content" -> Json.Str("Explain this line in detail: x = 1 + y * 2. " * 400))
+  def msg(t: String) = Json.obj("role" -> Json.Str("user"), "content" -> Json.Str(t))
+  val cache = PrefixCache(4L << 30)
+  for t <- Seq("Say hi.", "Say bye.") do
+    val prompt = chat.prompt(Seq(system, msg(t)), Nil, Map("enable_thinking" -> false))
+    println("lookup says " + cache.lookup(prompt).map(_._1) + " for " + prompt.length)
+    val s = Session(model, prompt, 8, chat.stops, cache, chat.marks(prompt), drafts = drafts)
+    Iterator.continually(s.next()).takeWhile(_.isDefined).foreach(_ => ())
+    println(s"$t: ${prompt.length} tokens, cached ${s.timing.cachedTokens}, marks ${chat.marks(prompt)}, entries ${cache.size}")
+    s.close()
+  model.close()
+
+@main def qwen4Common(): Unit =
+  val dir = Models.snapshot("mlx-community/Qwen4-35B-A3B-oQ4e-mtp").get
+  val chat = Chat.load(dir)
+  val system = Json.obj("role" -> Json.Str("system"), "content" -> Json.Str("Explain this line in detail: x = 1 + y * 2. " * 400))
+  def msg(t: String) = Json.obj("role" -> Json.Str("user"), "content" -> Json.Str(t))
+  val Seq(a, b) = Seq("Say hi.", "Say bye.").map(t => chat.prompt(Seq(system, msg(t)), Nil, Map("enable_thinking" -> false)))
+  val common = a.zip(b).takeWhile((x, y) => x == y).length
+  println(s"common prefix $common of ${a.length}/${b.length}; marks ${chat.marks(a)} ${chat.marks(b)}")
+  println(chat.tokenizer.decode(a.slice(common - 5, common + 5).toIndexedSeq))
+  println("HEAD: " + chat.tokenizer.decode(a.take(40).toIndexedSeq).replace("\n", "\\n"))

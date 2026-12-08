@@ -17,7 +17,12 @@ final class Chat(val tokenizer: Tokenizer, val template: ChatTemplate, val stops
   def marks(prompt: Array[Int]): Seq[Int] =
     val start = tokenizer.id("<|im_start|>")
     val at = prompt.indices.filter(i => prompt(i) == start)
-    (at.lift(1).toSeq ++ at.lastOption.toSeq).filter(_ > 0).distinct
+    // "the second message" — or, when system messages lead (a template's own "Reasoning effort is set to off." beside the
+    // caller's), the first that is not one: the system prompt and the tools behind it, whatever the template adds
+    val system = tokenizer.encode("system")
+    val firstOther = if system.length != 1 then None
+      else at.find(i => i + 1 < prompt.length && prompt(i + 1) != system(0)).filter(_ > at(0))
+    (firstOther.orElse(at.lift(1)).toSeq ++ at.lastOption.toSeq).filter(_ > 0).distinct
 
   /** where to keep the state while answering (`Session`'s anchors): a tool call's opener, a token of its own — the
    * client writes the call back its own way (its JSON reformatted), the next prompt parts right after it */
