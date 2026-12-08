@@ -280,9 +280,32 @@ final class Qwen4State(val caches: Vector[LinearState | KvCache], val ple: Map[I
  * behind its own mixing; after the last layer a mixer, no final norm. What is not here yet: the full attention
  * (indexer), the PLE */
 final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Arr], own: Scope,
-    tableFiles: Map[String, SafeTensors.Located]) extends Model:
+    tableFiles: Map[String, SafeTensors.Located], hotAtLoad: Map[String, ExpertCache] = Map.empty,
+    hotFor: Int => Map[String, ExpertCache] = _ => Map.empty) extends Model:
   import config.*
   import Qwen4Names.P
+  // THE HOT EXPERTS NOW (as Qwen35's): a layer's few picks on its `slots` hottest experts in memory, the rest read from
+  // the files as picked; changed in place (`reslot`) between steps — the rest of the model and its prefixes untouched
+  @volatile private var hotExperts: Map[String, ExpertCache] = hotAtLoad
+
+  /** the hot experts a layer now; 0: all of them, mapped */
+  override def expertSlots: Int = hotExperts.values.headOption.map(_.slots).getOrElse(0)
+
+  /** HOT EXPERTS CHANGED IN PLACE: `slots` a layer (0: all of them, on the mapped file) — new caches made empty (filled
+   * by the next steps' misses), the old closed and their buffers given back. No reload: the weights stay mapped, the
+   * prefix cache and the states hold. The caller runs no step meanwhile. False: the model cannot (not mapped) */
+  override def reslot(slots: Int): Boolean =
+    val want = if slots >= experts then 0 else slots
+    if want == expertSlots then true
+    else
+      val next = if want == 0 then Map.empty[String, ExpertCache] else hotFor(want)
+      if want > 0 && next.isEmpty then false
+      else
+        val old = hotExperts
+        hotExperts = next
+        old.values.foreach { c => c.close(); c.buffers.foreach(own.release) }
+        Mlx.clearCache()
+        true
   private def w(name: String): Arr = weights.getOrElse(name, sys.error(s"no weight $name"))
   private def lin(prefix: String): QLinear =
     val (gs, b) = quantized.getOrElse(prefix, (groupSize, bits))
@@ -470,13 +493,26 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
       Seq(1, n, experts))
     val s0 = takeAlong(gates, inds, -1)
     val scores = divide(s0, sum(s0, -1, keepdims = true))
-    def glu(v: Arr, idx: Arr, sorted: Boolean) =
-      def at(t: (Arr, Arr, Arr, Int, Int), u: Arr) = gatherQmm(u, t._1, t._2, t._3, idx, transpose = true, t._4, t._5, sorted)
-      at(l.experts._3, swiglu(at(l.experts._1, v), at(l.experts._2, v)))
+    type Q = (Arr, Arr, Arr, Int, Int)
+    def glu(v: Arr, idx: Arr, sorted: Boolean, on: (Q, Q, Q) = l.experts) =
+      def at(t: Q, u: Arr) = gatherQmm(u, t._1, t._2, t._3, idx, transpose = true, t._4, t._5, sorted)
+      at(on._3, swiglu(at(on._1, v), at(on._2, v)))
+    val hot = if n * expertsPerToken < 64 then hotExperts.get(s"${P}layers.${l.i}.mlp.switch_mlp").orNull else null
     val xe = expandDims(expandDims(x, -2), -2)
     val k = expertsPerToken
     val y =
-      if n * k < 64 then squeeze(glu(xe, inds, sorted = false), -2)
+      if n * k < 64 then
+        // a step's few picks on the hot experts, when there are: read to the CPU, the missing ones read in, the picks
+        // mapped to their slots; more distinct experts than slots (a pass of several tokens): on all of them, mapped
+        if hot == null then squeeze(glu(xe, inds, sorted = false), -2)
+        else
+          val picks = inds.toInts
+          if picks.distinct.length > hot.slots then squeeze(glu(xe, inds, sorted = false), -2)
+          else
+            val slots = astype(ints(hot.slotsOf(picks), 1, n, k), Dtype.UInt32)
+            def s(t: Q, at: Int): Q = (hot.buffers(at), hot.buffers(at + 1), hot.buffers(at + 2), t._4, t._5)
+            val e = l.experts
+            squeeze(glu(xe, slots, sorted = false, (s(e._1, 0), s(e._2, 3), s(e._3, 6))), -2)
       else
         val flat = reshape(inds, n * k)
         val order = argsort(flat, 0)
@@ -772,7 +808,7 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
 
 object Qwen4Load:
   /** the weights of the trunk, mapped: the n-gram tables, the vision tower and the MTP head left unread */
-  def apply(dir: Path, mapped: Boolean = SafeTensors.mappedByDefault): Qwen4 =
+  def apply(dir: Path, mapped: Boolean = SafeTensors.mappedByDefault, expertSlots: Int = 0): Qwen4 =
     Mlx.init()
     // MLX keeps freed buffers for reuse: after a long prompt 7 GB of them beside the 20 GB of weights made a step 5×
     // slower (the weights paged out). A small limit: prefill 380 tok/s, decode 34 tok/s at 12k tokens (SPRINT.md).
@@ -782,7 +818,11 @@ object Qwen4Load:
     val own = new Scope
     given Scope = own
     val want = Qwen4Names.trunk(config).toSet
-    val all = SafeTensors.shards(dir).flatMap(SafeTensors.load(_, mapped, SafeTensors.alignInPlace)).toMap
+    val hot = expertSlots > 0 && config.experts > expertSlots
+    require(!hot || mapped, "hot experts need the weights mapped")
+    // the experts mapped cold when hot: their pages read only as the GPU uses them
+    val expertTensor = (k: String) => hot && k.contains(".mlp.switch_mlp.")
+    val all = SafeTensors.shards(dir).flatMap(SafeTensors.load(_, mapped, SafeTensors.alignInPlace, expertTensor)).toMap
     val (trunk, rest) = all.partition((k, _) => want(k))
     rest.values.foreach(own.release)
     evalAll(trunk.values.toSeq)
@@ -790,4 +830,15 @@ object Qwen4Load:
     val tables = Qwen4Names.tables(config).toSet
     val located = SafeTensors.shards(dir).flatMap(SafeTensors.locate(_, SafeTensors.alignInPlace)).toMap
       .filter((k, _) => tables(k))
-    Qwen4(config, trunk, own, located)
+    // the caches of `n` hot experts a layer, made now or later (`reslot`): the experts' places in the files
+    def hotFor(n: Int): Map[String, ExpertCache] =
+      if !mapped || config.experts <= 0 || n <= 0 || n >= config.experts then Map.empty
+      else
+        val where = SafeTensors.shards(dir).flatMap(SafeTensors.locate(_, SafeTensors.alignInPlace)).toMap
+        (0 until config.layers).map { i =>
+          val prefix = s"${Qwen4Names.P}layers.$i.mlp.switch_mlp"
+          val parts = for m <- Vector("gate_proj", "up_proj", "down_proj"); t <- Vector("weight", "scales", "biases")
+            yield where(s"$prefix.$m.$t")
+          prefix -> ExpertCache(n, config.experts, parts, own)
+        }.toMap
+    Qwen4(config, trunk, own, located, if hot then hotFor(expertSlots) else Map.empty, hotFor)

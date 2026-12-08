@@ -86,5 +86,5 @@ object Model:
     modelType(dir).getOrElse(sys.error(s"no config.json in $dir")) match
       case "qwen3" => Qwen3.load(dir, mapped, inPlace)
       case "qwen3_5" | "qwen3_5_moe" => Qwen35.load(dir, mapped, inPlace, expertSlots, mtp)
-      case "qwen4_moe" => Qwen4Load(dir, mapped)
+      case "qwen4_moe" => Qwen4Load(dir, mapped, expertSlots)
       case other => sys.error(s"a model type not supported: $other")
