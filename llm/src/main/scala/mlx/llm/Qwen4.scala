@@ -163,6 +163,8 @@ object NGram:
     }
 
 object Qwen4:
+  /** the next layer's hot experts read ahead (MLX_SCALA_READ_AHEAD=0: off) */
+  def readAhead: Boolean = !sys.env.get("MLX_SCALA_READ_AHEAD").contains("0")
   /** a state kept: each layer's cache (KV or linear), each PLE layer's and each indexer's */
   final class Snapshot(val snaps: Vector[KvCache.Snap | LinearState.Snap], val ple: Map[Int, PleState.Snap],
       val index: Map[Int, IndexState.Snap], owner: Scope | Null = null) extends Model.Snapshot:
@@ -506,7 +508,18 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
         // mapped to their slots; more distinct experts than slots (a pass of several tokens): on all of them, mapped
         if hot == null then squeeze(glu(xe, inds, sorted = false), -2)
         else
-          val picks = inds.toInts
+          // READ AHEAD (as Qwen3.5's): the next layer's router on this layer's input guesses its picks, read in on a thread
+          // while the GPU computes; the guess and these picks come to the CPU in one wait
+          val nextHot = if l.i + 1 < layers then hotExperts.get(s"${P}layers.${l.i + 1}.mlp.switch_mlp") else None
+          val picks =
+            if nextHot.isEmpty || !Qwen4.readAhead then inds.toInts
+            else
+              val gl = matmul(x, transpose(blocks(l.i + 1).router, 1, 0))
+              val guess = slice(argpartition(gl, experts - expertsPerToken, -1), Seq(0, 0, experts - expertsPerToken),
+                Seq(1, n, experts))
+              val Seq(p, g) = readInts(Seq(inds, guess)): @unchecked
+              nextHot.get.prefetch(g)
+              p
           if picks.distinct.length > hot.slots then squeeze(glu(xe, inds, sorted = false), -2)
           else
             val slots = astype(ints(hot.slotsOf(picks), 1, n, k), Dtype.UInt32)
