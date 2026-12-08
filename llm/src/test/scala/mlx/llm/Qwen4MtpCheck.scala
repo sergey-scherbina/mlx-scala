@@ -131,3 +131,44 @@ import okay.effects.json.Json
   println(s"common prefix $common of ${a.length}/${b.length}; marks ${chat.marks(a)} ${chat.marks(b)}")
   println(chat.tokenizer.decode(a.slice(common - 5, common + 5).toIndexedSeq))
   println("HEAD: " + chat.tokenizer.decode(a.take(40).toIndexedSeq).replace("\n", "\\n"))
+
+/** MLX's peak memory as a prompt is prefilled: after the load, then after prompts of growing length (the peak only grows) */
+@main def qwen4Peak(): Unit =
+  import mlx.*
+  val dir = Models.snapshot("mlx-community/Qwen4-35B-A3B-oQ4e-mtp").get
+  val model = Model.load(dir, mapped = true)
+  def gb(b: Long) = f"${b / 1e9}%.1f"
+  println(s"after load: active ${gb(Mlx.activeMemory)} cache ${gb(Mlx.cacheMemory)} peak ${gb(Mlx.peakMemory)}")
+  val unit = Array.tabulate(997)(i => (i * 7919) % 150000 + 1000)
+  for n <- Seq(2000, 8000, 16000, 32000) do
+    val prompt = Array.tabulate(n)(i => unit(i % unit.length))
+    val s = Session(model, prompt, 2, _ => false)
+    val t = System.nanoTime()
+    s.next()
+    println(f"prefill $n tokens: ${(System.nanoTime() - t) / 1e9}%.1f s (${n / ((System.nanoTime() - t) / 1e9)}%.0f tok/s); " +
+      s"active ${gb(Mlx.activeMemory)} cache ${gb(Mlx.cacheMemory)} peak ${gb(Mlx.peakMemory)}")
+    s.close()
+  model.close()
+
+/** MTP drafts with and without the text's repeats checked instead (lookupMin 0 / n) on a prompt that copies a file:
+ * speed and rounds — `sbt "llmJVM/Test/runMain mlx.llm.qwen4Hybrid 1 300"` (drafts, tokens) */
+@main def qwen4Hybrid(drafts: Int, tokens: Int): Unit =
+  val dir = Models.snapshot("mlx-community/Qwen4-35B-A3B-oQ4e-mtp").get
+  val model = Model.load(dir)
+  val chat = Chat.load(dir)
+  val source = Files.readString(Paths.get(sys.props("user.home"), "work", "my", "mlx-scala", "llm", "src", "main",
+    "scala", "mlx", "llm", "PrefixCache.scala"))
+  val prompt = chat.ask("Here is a Scala file. Output the whole file again, unchanged except that the class PrefixCache " +
+    s"is renamed PrefixKeep.\n\n```scala\n$source\n```", Map("enable_thinking" -> false))
+  println(s"prompt ${prompt.length} tokens")
+  for (min, label) <- Seq((0, "MTP only"), (6, "copy>=6"), (4, "copy>=4"), (0, "MTP only"), (6, "copy>=6")) do
+    Session.lookupMin = min
+    val s = Session(model, prompt, tokens, chat.stops, drafts = drafts)
+    val first = s.next()
+    val t1 = System.nanoTime()
+    val rest = Iterator.continually(s.next()).takeWhile(_.isDefined).flatten.toVector
+    val secs = (System.nanoTime() - t1) / 1e9
+    println(f"  $label%-9s ${rest.length + 1} tokens, ${rest.length / secs}%.1f tok/s, passes ${s.passes} (text ${s.textRounds}), " +
+      f"taken ${s.taken} of ${s.guessed}")
+    s.close()
+  model.close()

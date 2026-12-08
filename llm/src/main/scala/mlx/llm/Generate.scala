@@ -68,6 +68,8 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
   var guessed = 0
   var taken = 0
   var passes = 0
+  /** the rounds that checked a repeat of the text instead of the draft layer's guesses */
+  var textRounds = 0
 
   private def step(input: Arr): Arr = Scope(carry)(choose(masked(model.logits(input, state.nn))))
 
@@ -191,6 +193,7 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
           y = null
           pendingT = ints(Array(last), 1, 1)(using carry)
           ready += last
+          text += last
         else drafted()
         if made == 0 then firstAt = System.nanoTime()
         return give(ready.dequeue())
@@ -283,7 +286,13 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
     val d = draftState.nn
     val m = pendingT.nn.dim(1)
     var kept = 0
-    val input = Scope(carry) {
+    // A LONG REPEAT in the text (an edit that copies the file, a quoted block) is checked instead of the draft layer's
+    // guesses: `Session.lookupMin` tokens or more follow the last tokens where they were before. The pairs pending stay
+    // for the draft layer, which takes them with its next round
+    val copy = if Session.lookupMin > 0 then lookup(Session.lookupMax) else Array.empty[Int]
+    val viaText = Session.lookupMin > 0 && copy.length >= Session.lookupMin
+    val tries = if viaText then copy.length else drafts
+    val input = if viaText then ints(last +: copy, 1, tries + 1)(using carry) else Scope(carry) {
       var o = model.draft(pendingH.nn, pendingT.nn, d)
       if m > 1 then o = slice(o, Seq(0, m - 1, 0), Seq(1, m, o.dim(2)))
       kept = d.offset
@@ -296,9 +305,10 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
     }
     // the drafts started on the GPU while the pass checking them is built
     input.evalAsync()
-    d.offset = kept
-    carry.release(pendingH.nn)
-    carry.release(pendingT.nn)
+    if !viaText then
+      d.offset = kept
+      carry.release(pendingH.nn)
+      carry.release(pendingT.nn)
     val at = st.checkpoint()
     val h = Scope(carry)(model.hiddenStates(input, st, all = true))
     val p = Scope(carry)(sampling.picks(model.head(h)))
@@ -306,22 +316,33 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
     carry.release(input)
     carry.release(p)
     var a = 0
-    while a < drafts && in(a + 1) == picks(a) do a += 1
-    if a < drafts && !st.rewind(at, a + 1) then
+    while a < tries && in(a + 1) == picks(a) do a += 1
+    if a < tries && !st.rewind(at, a + 1) then
       Scope(carry)(model.logits(ints(in.take(a + 1), 1, a + 1), st).eval())
     at.close()
     passes += 1
-    guessed += drafts
+    guessed += tries
     taken += a
     fedMore(in.take(a + 1))
     last = picks(a)
     val chosen = in.slice(1, a + 1) :+ last
     ready ++= chosen
-    pendingH = if a == drafts then h else
+    text ++= chosen
+    val newH = if a == tries then h else
       val r = Scope(carry)(slice(h, Seq(0, 0, 0), Seq(1, a + 1, h.dim(2))))
       carry.release(h)
       r
-    pendingT = ints(chosen, 1, a + 1)(using carry)
+    val newT = ints(chosen, 1, a + 1)(using carry)
+    if !viaText then
+      pendingH = newH
+      pendingT = newT
+    else
+      // the draft layer still owes the pairs of earlier rounds: these come after them
+      val (oh, ot) = (pendingH.nn, pendingT.nn)
+      pendingH = Scope(carry)(concatenate(Seq(oh, newH), 1)).eval()
+      pendingT = Scope(carry)(concatenate(Seq(ot, newT), 1)).eval()
+      carry.release(oh); carry.release(ot); carry.release(newH); carry.release(newT)
+      textRounds += 1
 
   /** a pass checking guesses: `token` the last chosen (read, not fed), `guess` what the text says follows it. One
    * pass over `token` and the guesses; they are taken while the model's picks agree, its pick after them the next
@@ -427,6 +448,10 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
     if draftState != null then draftState.nn.close()
 
 object Session:
+  /** a repeat in the text of at least this many tokens is checked instead of the draft layer's guesses (0: never):
+   * MLX_SCALA_LOOKUP_MIN, 6 */
+  @volatile var lookupMin: Int = sys.env.get("MLX_SCALA_LOOKUP_MIN").flatMap(_.toIntOption).getOrElse(6)
+  @volatile var lookupMax: Int = sys.env.get("MLX_SCALA_LOOKUP_MAX").flatMap(_.toIntOption).getOrElse(8)
   /** a prompt's tokens a pass */
   val chunk = 2048
   /** a long prompt's state kept every this many tokens (MLX_SCALA_CHECKPOINT; 0: never) */
