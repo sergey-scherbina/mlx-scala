@@ -107,6 +107,8 @@ private object C:
   def okm_set_cache_limit(limit: Long): Long = extern
   def okm_export_dot(a: Long, path: CString): CInt = extern
   def okm_peak_memory(): Long = extern
+  def okm_set_wired_limit(limit: Long): Long = extern
+  def okm_wired_limit(): Long = extern
 
 /** THE FLAT LAYER on Scala Native: the same functions as the JVM's `Okm`, called directly; int arrays copied to the
  * stack of the call */
@@ -301,3 +303,5 @@ private[mlx] object Okm:
   def setCacheLimit(limit: Long): Long = C.okm_set_cache_limit(limit)
   def exportDot(a: Long, path: String): Int = Zone.acquire(implicit z => C.okm_export_dot(a, toCString(path)))
   def peakMemory(): Long = C.okm_peak_memory()
+  def setWiredLimit(limit: Long): Long = C.okm_set_wired_limit(limit)
+  def wiredLimit(): Long = C.okm_wired_limit()

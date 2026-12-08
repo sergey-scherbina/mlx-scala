@@ -124,6 +124,8 @@ private[mlx] object Okm:
   private val hSetCacheLimit = fn("okm_set_cache_limit", J, J)
   private val hExportDot = fn("okm_export_dot", I, J, J)
   private val hPeak = fn("okm_peak_memory", J)
+  private val hSetWiredLimit = fn("okm_set_wired_limit", J, J)
+  private val hWiredLimit = fn("okm_wired_limit", J)
 
   def init(): Int = hInit.invokeExact()
   def error(): String =
@@ -382,3 +384,5 @@ private[mlx] object Okm:
       r
     finally arena.close()
   def peakMemory(): Long = hPeak.invokeExact()
+  def setWiredLimit(limit: Long): Long = hSetWiredLimit.invokeExact(limit)
+  def wiredLimit(): Long = hWiredLimit.invokeExact()

@@ -284,6 +284,13 @@ object Mlx:
    * prompt's buffers kept whole, gigabytes, after it); the old limit back */
   def setCacheLimit(bytes: Long): Long = Okm.setCacheLimit(bytes)
   def peakMemory: Long = Okm.peakMemory()
+  /** the wired limit (Metal residency budget): the total GPU memory the kernel keeps resident. Set 0 to disable (the
+   * kernel pages buffers in and out as needed — stable speed, but system GPU memory grows); set a byte value to cap
+   * residency (speed when under the cap, drops when buffers are evicted — a ~5x drop seen at ~27/32 GB on a 32 GB
+   * machine). The previous limit back */
+  def setWiredLimit(bytes: Long): Long = Okm.setWiredLimit(bytes)
+  /** the current wired limit in bytes (0: disabled) */
+  def wiredLimit: Long = Okm.wiredLimit()
 
 /** A CUSTOM METAL KERNEL: its source, run on arrays — MLX's `fast.metal_kernel`. Applied with its outputs' shapes and
  * types, the grid and threadgroup, template arguments (ints, dtypes, bools) */

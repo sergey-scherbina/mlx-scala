@@ -368,6 +368,13 @@ int okm_clear_cache(void) { return mlx_clear_cache(); }
 // the bytes MLX keeps for reuse now; the most it may keep (beyond it a freed buffer is given back), the old limit back
 long okm_cache_memory(void) { size_t r = 0; mlx_get_cache_memory(&r); return (long)r; }
 long okm_set_cache_limit(long limit) { size_t r = 0; mlx_set_cache_limit(&r, (size_t)limit); return (long)r; }
+// the wired limit (Metal residency budget): total GPU memory the kernel keeps resident. Set 0 to disable (the
+// kernel pages buffers in and out as needed — stable speed, but system GPU memory grows); set a byte value to cap
+// residency (speed when under the cap, drops when buffers are evicted). The previous limit back
+static size_t wired_limit_val = 0;
+long okm_set_wired_limit(long limit) { size_t r = 0; size_t prev = wired_limit_val; mlx_set_wired_limit(&r, (size_t)limit); wired_limit_val = (size_t)limit; return (long)prev; }
+// the current wired limit in bytes (0: disabled)
+long okm_wired_limit(void) { return (long)wired_limit_val; }
 
 // A TENSOR OF A FILE, MAPPED: bytes [offset, offset + nbytes) of the file, an array of `dtype` and `shape` over the
 // file's own pages — no copy: Metal wraps page-aligned memory as it is (newBuffer bytesNoCopy), the tensor a view
