@@ -7,9 +7,9 @@ import okay.effects.json.Json
  * token, and the drafts taken (of those made) and the speeds are printed.
  *
  * `sbt "llmJVM/Test/runMain mlx.llm.qwen4MtpCheck 2 200"` (drafts, tokens) */
-@main def qwen4MtpCheck(drafts: Int, tokens: Int): Unit =
+@main def qwen4MtpCheck(drafts: Int, tokens: Int, slots: Int = 0): Unit =
   val dir = Models.snapshot("mlx-community/Qwen4-35B-A3B-oQ4e-mtp").get
-  val model = Model.load(dir)
+  val model = Model.load(dir, mapped = true, expertSlots = slots)
   val chat = Chat.load(dir)
   val source = Files.readString(Paths.get(sys.props("user.home"), "work", "my", "mlx-scala", "llm", "src", "main",
     "scala", "mlx", "llm", "Generate.scala")).take(3000)
