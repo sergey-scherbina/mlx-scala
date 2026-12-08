@@ -46,6 +46,17 @@ final class PrefixCache(val budget: Long = 4L << 30, val store: PrefixStore | Nu
     entries += Entry(tokens, snapshot)
     while bytes > budget && entries.size > 1 do entries.remove(0).snapshot.close()
 
+  /** EVERY SNAPSHOT IN MEMORY written to the store (those on disk already are skipped), the least recently used first so
+   * the most recent are the newest files when the store's budget drops the oldest: called before the model is closed
+   * (a reload for the memory, an unload) and in a pause — the conversation of an agent (100k tokens, 2.4 GB on Qwen4)
+   * comes back from the disk in seconds instead of being computed again in minutes. How many were written */
+  def persist(): Int =
+    if store == null then 0
+    else
+      val before = store.nn.size
+      entries.toVector.foreach(e => store.nn.save(e.tokens, e.snapshot))
+      store.nn.size - before
+
   def clear(): Unit =
     entries.foreach(_.snapshot.close())
     entries.clear()

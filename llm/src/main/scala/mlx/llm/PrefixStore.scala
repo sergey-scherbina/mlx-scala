@@ -61,10 +61,10 @@ final class PrefixStore(val dir: Path, model: Model, val budget: Long = 4L << 30
 
 object PrefixStore:
   /** a directory for a model's prefixes: under `root`, by the model's directory's name */
-  def forModel(root: Path, modelDir: Path, model: Model): PrefixStore =
+  def forModel(root: Path, modelDir: Path, model: Model, budget: Long = 4L << 30): PrefixStore =
     val snap = modelDir.getFileName.toString
     val repo = Option(modelDir.getParent).flatMap(p => Option(p.getParent)).map(_.getFileName.toString).getOrElse("")
-    PrefixStore(root.resolve(s"$repo-$snap".replaceAll("[^A-Za-z0-9._-]", "_")), model)
+    PrefixStore(root.resolve(s"$repo-$snap".replaceAll("[^A-Za-z0-9._-]", "_")), model, budget)
 
   /** a .safetensors file's metadata: its header's `__metadata__`, read without the tensors */
   private def header(p: Path): Option[Map[String, String]] =

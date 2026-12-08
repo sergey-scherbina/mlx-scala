@@ -37,3 +37,40 @@ class PrefixStoreSuite extends munit.FunSuite:
         f"prefill ${ta.prefillNanos / 1e6}%.0f ms, then ${tb.prefillNanos / 1e6}%.0f ms")
       restarted.clear()
       model.close()
+
+/** the whole cache written before a model is closed (`PrefixCache.persist`): the conversation's later snapshots, not
+ * only the first mark, come back after the model is loaded again */
+class PrefixPersistSuite extends munit.FunSuite:
+  override val munitTimeout = scala.concurrent.duration.Duration(10, "min")
+  private def msg(role: String, text: String) = Json.obj("role" -> Json.Str(role), "content" -> Json.Str(text))
+
+  test("persist: the snapshots after the first mark come back from disk"):
+    val repo = "mlx-community/Qwen3-4B-4bit"
+    val dir = Models.snapshot(repo)
+    assume(dir.isDefined, s"$repo is not in the HuggingFace cache")
+    val chat = Chat.load(dir.get)
+    val model = Model.load(dir.get)
+    val root = java.nio.file.Files.createTempDirectory("prefixes")
+    def run(cache: PrefixCache, prompt: Array[Int]) =
+      val s = Session(model, prompt, 8, chat.stops, cache, chat.marks(prompt), anchors = chat.anchors)
+      val out = Iterator.continually(s.next()).takeWhile(_.isDefined).flatten.toVector
+      val t = s.timing
+      s.close()
+      (out, t)
+    val system = msg("system", "You are a terse assistant who answers in one short sentence. " * 120)
+    val prompt = chat.prompt(Seq(system, msg("user", "What is the capital of Japan?")), Nil,
+      Map("enable_thinking" -> false))
+    val first = PrefixCache(store = PrefixStore.forModel(root, dir.get, model))
+    val (a, _) = run(first, prompt)
+    val onDisk = first.store.nn.size
+    val written = first.persist()
+    assertEquals(first.store.nn.size, onDisk + written)
+    assertEquals(first.persist(), 0, "a second persist writes nothing new")
+    first.clear()
+    val again = PrefixCache(store = PrefixStore.forModel(root, dir.get, model))
+    assertEquals(again.store.nn.size, onDisk + written)
+    val (b, tb) = run(again, prompt)
+    assertEquals(b, a)
+    assert(tb.cachedTokens >= 1024, s"${tb.cachedTokens} cached")
+    again.clear()
+    model.close()
