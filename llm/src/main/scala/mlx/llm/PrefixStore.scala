@@ -19,6 +19,9 @@ final class PrefixStore(val dir: Path, model: Model, val budget: Long = 4L << 30
 
   def size: Int = index.size
 
+  /** the files' bytes */
+  def bytes: Long = index.iterator.map(e => try Files.size(e.path) catch case _: java.io.IOException => 0L).sum
+
   /** the longest prefix on disk that `prompt` begins with, shorter than it */
   def best(prompt: Array[Int], longerThan: Int): Option[Int] =
     index.iterator.filter(e => e.tokens.length > longerThan && e.tokens.length < prompt.length &&

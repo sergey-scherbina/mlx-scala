@@ -74,3 +74,43 @@ class PrefixPersistSuite extends munit.FunSuite:
     assert(tb.cachedTokens >= 1024, s"${tb.cachedTokens} cached")
     again.clear()
     model.close()
+
+/** a long prompt's checkpoints: the state kept every so many tokens (the latest alone), so a prompt cut off or sent
+ * again continues from there */
+class CheckpointSuite extends munit.FunSuite:
+  override val munitTimeout = scala.concurrent.duration.Duration(10, "min")
+  private def msg(role: String, text: String) = Json.obj("role" -> Json.Str(role), "content" -> Json.Str(text))
+
+  test("a prompt cut off after its checkpoint is continued from it, the same answer"):
+    val repo = "mlx-community/Qwen3-4B-4bit"
+    val dir = Models.snapshot(repo)
+    assume(dir.isDefined, s"$repo is not in the HuggingFace cache")
+    val chat = Chat.load(dir.get)
+    val model = Model.load(dir.get)
+    val prompt = chat.prompt(Seq(msg("system", "You are a terse assistant. " * 400), msg("user", "Capital of Japan?")),
+      Nil, Map("enable_thinking" -> false))
+    val saved = Session.checkpointEvery
+    Session.checkpointEvery = 512
+    try
+      val cache = PrefixCache()
+      // the first session is cut off 1000 tokens in (a client gone): only checkpoints were kept
+      val cut = Session(model, prompt, 8, chat.stops, cache, Nil)
+      while cut.prefillAt < 1000 && cut.prefillStep(256) do ()
+      cut.close()
+      assertEquals(cache.size, 1, "the latest checkpoint alone")
+      val whole = PrefixCache()
+      def answer(c: PrefixCache) =
+        val s = Session(model, prompt, 8, chat.stops, c, Nil)
+        val out = Iterator.continually(s.next()).takeWhile(_.isDefined).flatten.toVector
+        val t = s.timing
+        s.close()
+        (out, t)
+      val (a, ta) = answer(cache)
+      assert(ta.cachedTokens >= 512, s"${ta.cachedTokens} cached: resumed from the checkpoint")
+      val (b, tb) = answer(whole)
+      assertEquals(tb.cachedTokens, 0)
+      assertEquals(a, b)
+      cache.clear(); whole.clear()
+    finally
+      Session.checkpointEvery = saved
+      model.close()

@@ -122,6 +122,18 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
   // THE PROMPT'S PLACE while it is fed (-1: not begun), and the marks ahead of it
   private var at = -1
   private var points: Seq[Int] = Nil
+  private var checkpoint: Array[Int] | Null = null
+
+  /** where the prompt ahead of `from` is checkpointed: every `Session.checkpointEvery` tokens (a prompt of
+   * 100k tokens cut off at 80k — a client gone, a memory reload — continues from its latest place, not from 0) */
+  private def checkpoints(from: Int): Seq[Int] =
+    val every = Session.checkpointEvery
+    if cache == null || every <= 0 then Nil
+    else Iterator.iterate((from / every + 1) * every)(_ + every).takeWhile(_ < prompt.length - 1).toSeq
+
+  /** how far the prompt is fed (-1: not begun) and how long it is: a long prefill's progress */
+  def prefillAt: Int = at
+  def promptLength: Int = prompt.length
 
   /** THE PROMPT, A CHUNK AT A TIME: one pass of at most `chunk` tokens; whether more is left to feed (all but the
    * prompt's last token — the first step's, `next`'s). From the longest prefix a cache keeps, if any; the state
@@ -137,7 +149,7 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
         state = reused.fold(model.newState())((_, snap) => model.restore(snap))
         at = reused.fold(0)(_._1)
         cached = at
-        points = marks.filter(m => m > at && m < prompt.length).sorted
+        points = (marks.filter(m => m > at && m < prompt.length) ++ checkpoints(at)).distinct.sorted
       if prompt.length - at > 1 then
         val next = points.find(_ > at).getOrElse(Int.MaxValue)
         val m = math.min(math.min(math.max(1, chunk), prompt.length - at - 1), next - at)
@@ -149,7 +161,12 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
         }
         at += m
         if at == next && cache != null then
+          val mark = marks.contains(at)
           cache.nn.add(prompt.take(at), state.nn.snapshot(), durable = marks.headOption.contains(at))
+          // a CHECKPOINT (not a mark) replaces the one before it: a long prompt keeps its latest place, not each
+          if !mark then
+            if checkpoint != null then cache.nn.remove(checkpoint.nn)
+            checkpoint = prompt.take(at)
       prompt.length - at > 1
 
   /** the next token, or none: the end of the turn (a stop token, not given), or `maxTokens` made */
@@ -412,6 +429,8 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
 object Session:
   /** a prompt's tokens a pass */
   val chunk = 2048
+  /** a long prompt's state kept every this many tokens (MLX_SCALA_CHECKPOINT; 0: never) */
+  @volatile var checkpointEvery: Int = sys.env.get("MLX_SCALA_CHECKPOINT").flatMap(_.toIntOption).getOrElse(16384)
 
 object Generate:
   /** every token to `emit`, the stop token too; what it measured */
