@@ -61,10 +61,17 @@ object Qwen4Names:
   private def hc(p: String): Vector[String] =
     Vector(s"$p.hc_norm.weight") ++ lin(s"$p.input_mix_weight_down") ++ lin(s"$p.input_mix_weight_up")
 
-  def layer(c: Qwen4Config, i: Int): Vector[String] =
-    val p = s"${P}layers.$i"
+  def layer(c: Qwen4Config, i: Int): Vector[String] = layerAt(s"${P}layers.$i", c.linear(i))
+
+  /** the draft layer's tensors (MTP): the fusion's two projections and norms, one full attention layer, a mixer */
+  def mtp(c: Qwen4Config): Vector[String] =
+    lin("mtp.fc_embedding") ++ lin("mtp.fc_hidden") ++
+      Vector("mtp.pre_fc_norm_embedding.weight", "mtp.pre_fc_norm_hidden.weight") ++ hc("mtp.hyper_connection_mixer") ++
+      layerAt("mtp.layers.0", false)
+
+  private def layerAt(p: String, linear: Boolean): Vector[String] =
     val branch =
-      if c.linear(i) then
+      if linear then
         Vector("A_log", "conv1d.weight", "dt_bias", "norm.weight").map(n => s"$p.linear_attn.$n") ++
           Vector("in_proj_a", "in_proj_b", "in_proj_qkv", "in_proj_z", "out_proj").flatMap(n => lin(s"$p.linear_attn.$n"))
       else
@@ -242,6 +249,20 @@ final class IndexState:
     count = snap.count
     if r0 != null then scope.release(r0.nn)
     if b0 != null then scope.release(b0.nn)
+  /** back to `len` positions: the raw keys past them dropped, and the blocks no longer complete (`ratio` tokens each) */
+  def truncate(len: Int, ratio: Int): Unit =
+    import Mlx.*
+    given Scope = scope
+    if raw != null && raw.nn.dim(1) > len then
+      val old = raw.nn
+      raw = contiguous(slice(old, Seq(0, 0, 0), Seq(1, len, old.dim(2)))).eval()
+      scope.release(old)
+    val whole = len / ratio
+    if blocks != null && count > whole then
+      val old = blocks.nn
+      blocks = if whole == 0 then null else contiguous(slice(old, Seq(0, 0, 0, 0), Seq(1, 1, whole, old.dim(3)))).eval()
+      scope.release(old)
+      count = whole
   def close(): Unit = scope.close()
 
 object IndexState:
@@ -367,9 +388,8 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
     val n = x.dim(1)
     add(x, reshape(multiply(expandDims(branch, -2), expandDims(gate, -1)), 1, n, streamDim))
 
-  private final class Layer(val i: Int):
-    private val p = s"${P}layers.$i"
-    val linear: Boolean = config.linear(i)
+  private final class Layer(val i: Int, p: String, val linear: Boolean):
+    val hotKey = s"$p.mlp.switch_mlp"
     val attnHyper = Hyper(s"$p.attn_hyper_connection", true)
     val mlpHyper = Hyper(s"$p.mlp_hyper_connection", true)
     // linear attention
@@ -484,7 +504,7 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
   private val ples: Map[Int, Ple] = (0 until layers).filter(config.hasPle)
     .map(i => i -> Ple(i, pleLayers.indexOf(i + 1))).toMap
 
-  private val blocks = Vector.tabulate(layers)(Layer(_))
+  private val blocks = Vector.tabulate(layers)(i => Layer(i, s"${P}layers.$i", config.linear(i)))
   private val mixer = Hyper(s"${P}hyper_connection_mixer", false)
 
   /** the experts' mixture on x [1, n, H] */
@@ -499,7 +519,7 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
     def glu(v: Arr, idx: Arr, sorted: Boolean, on: (Q, Q, Q) = l.experts) =
       def at(t: Q, u: Arr) = gatherQmm(u, t._1, t._2, t._3, idx, transpose = true, t._4, t._5, sorted)
       at(on._3, swiglu(at(on._1, v), at(on._2, v)))
-    val hot = if n * expertsPerToken < 64 then hotExperts.get(s"${P}layers.${l.i}.mlp.switch_mlp").orNull else null
+    val hot = if n * expertsPerToken < 64 then hotExperts.get(l.hotKey).orNull else null
     val xe = expandDims(expandDims(x, -2), -2)
     val k = expertsPerToken
     val y =
@@ -703,14 +723,17 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
     val e = reshape(embed.rows(reshape(ids, ids.dim(1))), 1, ids.dim(1), hidden)
     concatenate(Seq.fill(hcCount)(e), -1)
 
-  /** the layer i's output on the streams (linear layers only so far), its state moved on */
+  /** the layer i's output on the streams, its state moved on */
   def layer(i: Int, x0: Arr, state: Qwen4State, ids: Array[Int])(using Scope): Arr =
-    val l = blocks(i)
     val x = ples.get(i).fold(x0)(p => add(x0, p(x0, ids, state.ple(i))))
+    block(blocks(i), x, state.caches(i), state.index.getOrElse(i, null))
+
+  /** a layer's attention (or linear) and experts on the streams x, its cache and indexer moved on */
+  private def block(l: Layer, x: Arr, cache: LinearState | KvCache, index: IndexState | Null)(using Scope): Arr =
     val (mixed, gate) = stage("attnHyper")(l.attnHyper(x))
-    val branch = stage(if l.linear then "linear" else "attention")(state.caches(i) match
+    val branch = stage(if l.linear then "linear" else "attention")(cache match
       case s: LinearState => linearAttention(l, mixed, s)
-      case c: KvCache => attention(l, mixed, c, state.index(i)))
+      case c: KvCache => attention(l, mixed, c, index.nn))
     val a = stage("back1")(back(x, branch, gate.nn))
     val (mixed2, gate2) = stage("mlpHyper")(l.mlpHyper(a))
     val m = stage("moe")(moe(l, mixed2))
@@ -764,23 +787,85 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
    * the state moved on by them — a long prompt in chunks of `chunk` tokens (the sparse selection's mask is chunk ×
    * context) */
   private def run(ids: Array[Int], states: Qwen4State, all: Boolean)(using s: Scope): Arr =
-    val parts = ids.grouped(Qwen4.chunk).toVector
+    val h = forward(ids, states, keepAll = false)
+    val out = Scope(s) {
+      val m = mixed(h)
+      val n = m.dim(1)
+      lmHead(if all then m else slice(m, Seq(0, n - 1, 0), Seq(1, n, hidden)))
+    }
+    s.release(h)
+    out
+
+  /** THE STREAMS [1, m, hc·H] after the last layer (before the final mixer), the state moved on: of the last chunk of
+   * `ids`, or with `keepAll` of every token (a draft layer is fed all of a prompt's) */
+  private def forward(ids: Array[Int], states: Qwen4State, keepAll: Boolean)(using s: Scope): Arr =
+    var kept = Vector.empty[Arr]
     var h: Arr | Null = null
-    for part <- parts do
+    for part <- ids.grouped(Qwen4.chunk) do
       var x = Scope(s)(embedStreams(ints(part, 1, part.length)))
       for i <- 0 until layers do
         val prev = x
         x = Scope(s)(layer(i, prev, states, part))
         s.release(prev)
-      if h != null then s.release(h.nn)
-      h = x.eval()
-    val out = Scope(s) {
-      val m = mixed(h.nn)
-      val n = m.dim(1)
-      lmHead(if all then m else slice(m, Seq(0, n - 1, 0), Seq(1, n, hidden)))
+      if keepAll then kept :+= x.eval()
+      else
+        if h != null then s.release(h.nn)
+        h = x.eval()
+    if !keepAll then h.nn
+    else if kept.size == 1 then kept.head
+    else
+      val all = Scope(s)(concatenate(kept, 1)).eval()
+      kept.foreach(s.release)
+      all
+
+  // THE DRAFT LAYER (multi-token prediction): the token after the next guessed from the streams that chose the next
+  // and the next's embedding — fused (the embedding projected, the streams normed together and projected each), a full
+  // attention layer of its own (`mtp.layers.0`, hyper-connections, indexer, experts), the final mixer for the logits
+  private val mtpLayer: Layer | Null =
+    if weights.contains("mtp.fc_embedding.weight") then Layer(layers, "mtp.layers.0", false) else null
+  private lazy val mtpMixer = Hyper("mtp.hyper_connection_mixer", false)
+  private lazy val mtpFcEmbedding = lin("mtp.fc_embedding")
+  private lazy val mtpFcHidden = lin("mtp.fc_hidden")
+  private lazy val mtpEmbedNorm = centred("mtp.pre_fc_norm_embedding.weight")
+  private lazy val mtpHiddenNorm = centred("mtp.pre_fc_norm_hidden.weight")
+
+  override def newDraft(): Model.Draft | Null =
+    if mtpLayer == null then null else Qwen4Draft(KvCache(kvHeads, headDim), IndexState(), indexerCompress)
+
+  override def draft(h0: Arr, ids: Arr, d: Model.Draft)(using s: Scope): Arr =
+    val dr = d.asInstanceOf[Qwen4Draft]
+    val n = ids.dim(1)
+    // a draft's own output carries its mixed hidden after the streams: only the streams are the next draft's input
+    val h = if h0.dim(2) == streamDim then h0 else Scope(s)(slice(h0, Seq(0, 0, 0), Seq(1, n, streamDim)))
+    val x = Scope(s) {
+      val e = reshape(embed.rows(reshape(ids, n)), 1, n, hidden)
+      val pe = mtpFcEmbedding(astype(multiply(rmsNorm(astype(e, Dtype.Float32), none, eps), mtpEmbedNorm), e.dtype))
+      val hs = reshape(astype(multiply(rmsNorm(astype(h, Dtype.Float32), none, eps), mtpHiddenNorm), h.dtype),
+        1, n, hcCount, hidden)
+      val ph = mtpFcHidden(hs)
+      reshape(add(expandDims(pe, -2), ph), 1, n, streamDim)
     }
-    s.release(h.nn)
-    out
+    val streams = Scope(s)(block(mtpLayer.nn, x, dr.kv, dr.index))
+    s.release(x)
+    val y = Scope(s)(concatenate(Seq(streams, mtpMixer(streams)._1), -1))
+    s.release(streams)
+    if h.ne(h0) then s.release(h)
+    y
+
+  override def hiddenStates(ids: Arr, state: Model.State, all: Boolean)(using s: Scope): Arr =
+    val h = forward(ids.toInts, state.asInstanceOf[Qwen4State], keepAll = all)
+    if all then h
+    else
+      val n = h.dim(1)
+      val last = Scope(s)(slice(h, Seq(0, n - 1, 0), Seq(1, n, streamDim)))
+      s.release(h)
+      last
+
+  /** the logits of streams [1, n, hc·H] (a trunk pass's), or of a draft's output (streams, then its mixed hidden) */
+  override def head(h: Arr)(using s: Scope): Arr = Scope(s) {
+    if h.dim(2) == streamDim then lmHead(mixed(h))
+    else lmHead(slice(h, Seq(0, 0, streamDim), Seq(1, h.dim(1), streamDim + hidden)))
+  }
 
   /** the logits [1, vocab] after the last of `ids`, the state moved on by them */
   def logits(ids: Array[Int], states: Qwen4State)(using s: Scope): Arr =
@@ -840,7 +925,7 @@ object Qwen4Load:
     val config = Qwen4Config(Json.fromText(Files.readString(dir.resolve("config.json"))))
     val own = new Scope
     given Scope = own
-    val want = Qwen4Names.trunk(config).toSet
+    val want = (Qwen4Names.trunk(config) ++ Qwen4Names.mtp(config)).toSet
     val hot = expertSlots > 0 && config.experts > expertSlots
     require(!hot || mapped, "hot experts need the weights mapped")
     // the experts mapped cold when hot: their pages read only as the GPU uses them
@@ -863,5 +948,19 @@ object Qwen4Load:
           val parts = for m <- Vector("gate_proj", "up_proj", "down_proj"); t <- Vector("weight", "scales", "biases")
             yield where(s"$prefix.$m.$t")
           prefix -> ExpertCache(n, config.experts, parts, own)
-        }.toMap
+        }.toMap ++ Option("mtp.layers.0.mlp.switch_mlp").filter(p => where.contains(s"$p.gate_proj.weight")).map { p =>
+          val parts = for m <- Vector("gate_proj", "up_proj", "down_proj"); t <- Vector("weight", "scales", "biases")
+            yield where(s"$p.$m.$t")
+          p -> ExpertCache(n, config.experts, parts, own)
+        }
     Qwen4(config, trunk, own, located, if hot then hotFor(expertSlots) else Map.empty, hotFor)
+
+/** Qwen4's draft layer's state: its KV cache and its indexer's; the positions set back drop the guesses past them */
+final class Qwen4Draft(val kv: KvCache, val index: IndexState, ratio: Int) extends Model.Draft:
+  def offset: Int = kv.offset
+  def offset_=(at: Int): Unit =
+    kv.offset = at
+    index.truncate(at, ratio)
+  def close(): Unit =
+    kv.close()
+    index.close()
