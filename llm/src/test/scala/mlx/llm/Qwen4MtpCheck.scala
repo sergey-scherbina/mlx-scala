@@ -57,3 +57,46 @@ import java.nio.file.{Files, Paths}
   val l = model.logits(Mlx.ints(ids, 1, ids.length), st).toFloats
   val top = l.zipWithIndex.sortBy(-_._1).take(3)
   println(s"after ${out.length} tokens: " + top.map((v, i) => f"${chat.tokenizer.decode(Seq(i))}%s $v%.3f").mkString(" | "))
+
+/** THE KV SNAPSHOT IN 8 BITS against the dense one: a state restored from each, the next token's logits compared, and
+ * the snapshots' bytes — `sbt "llmJVM/Test/runMain mlx.llm.qwen4KvSnap"` */
+@main def qwen4KvSnap(): Unit =
+  import mlx.*
+  val dir = Models.snapshot("mlx-community/Qwen4-35B-A3B-oQ4e-mtp").get
+  val model = Model.load(dir)
+  val chat = Chat.load(dir)
+  val source = Files.readString(Paths.get(sys.props("user.home"), "work", "my", "mlx-scala", "llm", "src", "main",
+    "scala", "mlx", "llm", "Generate.scala"))
+  val prompt = chat.ask(s"Explain what this Scala code does, in detail.\n\n```scala\n$source\n```",
+    Map("enable_thinking" -> false))
+  println(s"prompt ${prompt.length} tokens")
+  given Scope = new Scope
+  val generated = scala.collection.mutable.Map.empty[Int, Array[Int]]
+  def top(x: Array[Float]) = x.indexOf(x.max)
+  def run(bits: Int): (Array[Float], Array[Float], Long) =
+    Qwen4.kvSnapBits = bits
+    val st = model.newState()
+    val head = prompt.take(prompt.length - 1)
+    var at = 0
+    while at < head.length do
+      val m = math.min(512, head.length - at)
+      model.logits(Mlx.ints(head.slice(at, at + m), 1, m), st).eval()
+      at += m
+    val snap = st.snapshot()
+    val last = Mlx.ints(Array(prompt.last), 1, 1)
+    val a = model.logits(last, st).toFloats                      // the live state
+    val restored = model.restore(snap)
+    val b = model.logits(last, restored).toFloats                // restored from the snapshot
+    // greedy on from the restored state: 80 tokens
+    var tok = top(b)
+    val made = Array.fill(80)({ val t = tok; tok = top(model.logits(Mlx.ints(Array(t), 1, 1), restored).toFloats); t })
+    generated(bits) = made
+    (a, b, snap.bytes)
+  val (live0, back0, bytes0) = run(0)
+  val (live8, back8, bytes8) = run(8)
+  def diff(x: Array[Float], y: Array[Float]) = x.zip(y).map((p, q) => math.abs(p - q)).max
+  println(f"dense snapshot ${bytes0 / 1e6}%.1f MB, 8-bit ${bytes8 / 1e6}%.1f MB (${bytes8.toDouble / bytes0}%.2f)")
+  println(f"live vs restored dense: max |Δlogit| ${diff(live0, back0)}%.3f; live vs restored 8-bit: ${diff(live8, back8)}%.3f")
+  println(s"top token: live ${top(live0)}, dense ${top(back0)}, 8-bit ${top(back8)}")
+  println(s"greedy 80 tokens from the restored state: 8-bit equals dense for ${generated(0).zip(generated(8)).takeWhile((a, b) => a == b).length}")
+  model.close()

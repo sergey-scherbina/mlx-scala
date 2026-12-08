@@ -170,6 +170,9 @@ object NGram:
     }
 
 object Qwen4:
+  /** the bits a KV cache is kept in by a snapshot (prefix cache, disk): 8 (about half the bytes), 0: as it is; the live
+   * cache stays dense. MLX_SCALA_KV_SNAP_BITS */
+  @volatile var kvSnapBits: Int = sys.env.get("MLX_SCALA_KV_SNAP_BITS").flatMap(_.toIntOption).getOrElse(8)
   /** the next layer's hot experts read ahead (MLX_SCALA_READ_AHEAD=0: off) */
   def readAhead: Boolean = !sys.env.get("MLX_SCALA_READ_AHEAD").contains("0")
   /** a state kept: each layer's cache (KV or linear), each PLE layer's and each indexer's */
@@ -776,7 +779,7 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
 
   /** a fresh state: nothing fed yet (the PLE's history all eos) */
   def newState(): Qwen4State = Qwen4State(
-    blocks.map(l => if l.linear then LinearState() else KvCache(kvHeads, headDim)),
+    blocks.map(l => if l.linear then LinearState() else KvCache(kvHeads, headDim, Qwen4.kvSnapBits)),
     ples.keys.map(i => i -> PleState(Array.fill(ngramSize - 1)(ngramEos))).toMap,
     blocks.filterNot(_.linear).map(l => l.i -> IndexState()).toMap)
 

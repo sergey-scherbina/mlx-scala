@@ -46,7 +46,7 @@ final class QLinear(w: Arr, scales: Arr, biases: Arr, groupSize: Int, bits: Int)
 
 /** A LAYER'S KV CACHE: keys and values of the positions so far, in buffers grown 256 positions at a time; the new
  * positions written in place (`slice_update`), the positions so far a view */
-final class KvCache(kvHeads: Int, headDim: Int) extends Model.Draft:
+final class KvCache(kvHeads: Int, headDim: Int, snapBits: Int = 0) extends Model.Draft:
   private val own = new Scope
   private var keys: Arr | Null = null
   private var values: Arr | Null = null
@@ -86,36 +86,80 @@ final class KvCache(kvHeads: Int, headDim: Int) extends Model.Draft:
   /** the cache as it is: handles of its own on the same buffers (immutable: the next update copies, not this) */
   def snapshot(): KvCache.Snap =
     val sc = new Scope
-    KvCache.Snap(sc, if keys == null then null else keys.nn.retain(sc), if values == null then null else
-      values.nn.retain(sc), capacity, offset, kvHeads, headDim)
+    if keys != null && snapBits > 0 && offset > 0 && headDim % KvCache.group == 0 then
+      // QUANTIZED (`snapBits`): the positions held, 8 bits and a scale and a bias a group — about half the bytes, in
+      // memory and on disk; the live cache stays dense
+      val tmp = new Scope
+      given Scope = tmp
+      def q(a: Arr): (Arr, Arr, Arr) =
+        val (w, s, b) = quantize(slice(a, Seq(0, 0, 0, 0), Seq(1, kvHeads, offset, headDim)), KvCache.group, snapBits)
+        (w.eval().moveTo(sc), s.eval().moveTo(sc), b.eval().moveTo(sc))
+      val quant = KvCache.Quant(q(keys.nn), q(values.nn), snapBits)
+      tmp.close()
+      KvCache.Snap(sc, null, null, offset, offset, kvHeads, headDim, quant)
+    else
+      KvCache.Snap(sc, if keys == null then null else keys.nn.retain(sc), if values == null then null else
+        values.nn.retain(sc), capacity, offset, kvHeads, headDim)
   /** the cache a snapshot was */
   def restore(snap: KvCache.Snap): Unit =
-    keys = if snap.keys == null then null else snap.keys.nn.retain(own)
-    values = if snap.values == null then null else snap.values.nn.retain(own)
-    capacity = snap.capacity
-    offset = snap.offset
+    if snap.quant != null then
+      // back to dense (bf16), in a buffer with room to grow
+      val q = snap.quant.nn
+      val cap = (snap.offset + 255) / 256 * 256
+      val tmp = new Scope
+      given Scope = tmp
+      def dense(p: (Arr, Arr, Arr)): Arr =
+        val d = dequantize(p._1, p._2, p._3, KvCache.group, q.bits)
+        val padded = if cap > snap.offset then concatenate(Seq(d, zeros(Seq(1, kvHeads, cap - snap.offset, headDim),
+          d.dtype)), 2) else d
+        padded.eval().moveTo(own)
+      keys = dense(q.k)
+      values = dense(q.v)
+      tmp.close()
+      capacity = cap
+      offset = snap.offset
+    else
+      keys = if snap.keys == null then null else snap.keys.nn.retain(own)
+      values = if snap.values == null then null else snap.values.nn.retain(own)
+      capacity = snap.capacity
+      offset = snap.offset
 
   def close(): Unit = own.close()
 
 object KvCache:
+  /** the quantization group: values of a head's row that share a scale */
+  val group = 64
+  /** keys and values quantized (weights, scales, biases each) */
+  final class Quant(val k: (Arr, Arr, Arr), val v: (Arr, Arr, Arr), val bits: Int)
   /** a cache kept: its buffers (bf16), how far they hold */
   final class Snap(private[llm] val scope: Scope, private[llm] val keys: Arr | Null,
       private[llm] val values: Arr | Null, private[llm] val capacity: Int, private[llm] val offset: Int, kvHeads: Int,
-      headDim: Int):
-    def bytes: Long = 2L * capacity * kvHeads * headDim * 2
+      headDim: Int, private[llm] val quant: Quant | Null = null):
+    def bytes: Long =
+      if quant == null then 2L * capacity * kvHeads * headDim * 2
+      else (2L * offset * kvHeads * headDim * (quant.nn.bits / 8.0 + 4.0 / group)).toLong
     def close(): Unit = scope.close()
     /** the buffers cut to what they hold, named after layer `i` */
     def tensors(i: Int)(using Scope): Vector[(String, Arr)] =
-      if keys == null then Vector.empty
+      if quant != null then
+        val q = quant.nn
+        Vector(s"$i.kq" -> q.k._1, s"$i.ks" -> q.k._2, s"$i.kb" -> q.k._3,
+          s"$i.vq" -> q.v._1, s"$i.vs" -> q.v._2, s"$i.vb" -> q.v._3)
+      else if keys == null then Vector.empty
       else
         val stop = Seq(1, kvHeads, offset, headDim)
         Vector(s"$i.k" -> slice(keys.nn, Seq(0, 0, 0, 0), stop), s"$i.v" -> slice(values.nn, Seq(0, 0, 0, 0), stop))
-    def meta(i: Int): Map[String, String] = Map(s"$i.offset" -> offset.toString)
+    def meta(i: Int): Map[String, String] = Map(s"$i.offset" -> offset.toString) ++
+      (if quant == null then Map.empty else Map(s"$i.kvbits" -> quant.nn.bits.toString))
 
   /** a snapshot of layer `i` from a file's tensors (they hold `offset` positions, and no more room) */
   def snapOf(i: Int, t: Map[String, Arr], meta: Map[String, String], kvHeads: Int, headDim: Int): Snap =
     val offset = meta.get(s"$i.offset").map(_.toInt).getOrElse(0)
-    Snap(new Scope, t.get(s"$i.k").orNull, t.get(s"$i.v").orNull, offset, offset, kvHeads, headDim)
+    meta.get(s"$i.kvbits").map(_.toInt) match
+      case Some(bits) =>
+        def part(c: String) = (t(s"$i.${c}q"), t(s"$i.${c}s"), t(s"$i.${c}b"))
+        Snap(new Scope, null, null, offset, offset, kvHeads, headDim, Quant(part("k"), part("v"), bits))
+      case None => Snap(new Scope, t.get(s"$i.k").orNull, t.get(s"$i.v").orNull, offset, offset, kvHeads, headDim)
 
 /** QWEN3: a decoder of `layers` blocks — attention with GQA and q/k RMS norms, RoPE; a SwiGLU MLP — over quantized
  * weights; the embedding is the output layer too (tied) */
