@@ -192,3 +192,20 @@ import okay.effects.json.Json
     s.close()
   model.close()
 
+
+/** a decode's expert picks recorded (MLX_SCALA_EXPERT_TRACE) on a few texts, for simulating hot-set policies */
+@main def qwen4Trace(slots: Int, tokens: Int): Unit =
+  val dir = Models.snapshot("mlx-community/Qwen4-35B-A3B-oQ4e-mtp").get
+  val chat = Chat.load(dir)
+  val model = Model.load(dir, mapped = true, expertSlots = slots)
+  val root = Paths.get(sys.props("user.home"), "work", "my", "mlx-scala", "llm", "src", "main", "scala", "mlx", "llm")
+  for n <- Seq("Generate.scala", "PrefixCache.scala", "Qwen3.scala", "Chat.scala") do
+    val src = Files.readString(root.resolve(n)).take(3000)
+    val prompt = chat.ask(s"Explain what this Scala code does, in detail.\n\n```scala\n$src\n```", Map("enable_thinking" -> false))
+    val s = Session(model, prompt, tokens, chat.stops)
+    Iterator.continually(s.next()).takeWhile(_.isDefined).foreach(_ => ())
+    s.close()
+  ExpertCache.flushTrace()
+  val (h, m) = model.expertHits
+  println(f"trace written; live LRU hit rate ${100.0 * h / (h + m)}%.1f%% ($h hits, $m misses)")
+  model.close()

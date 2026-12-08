@@ -56,6 +56,7 @@ final class ExpertCache(val slots: Int, experts: Int, parts: Vector[SafeTensors.
   def slotsOf(ids: Array[Int]): Array[Int] =
     await()
     val wanted = ids.distinct
+    ExpertCache.trace.foreach(w => w.synchronized { w.write(System.identityHashCode(this) + " " + ids.mkString(",") + "\n") })
     require(wanted.length <= slots, s"${wanted.length} experts at once, $slots slots")
     if guess.nonEmpty then
       prefetchedUsed += wanted.count(guess)
@@ -92,6 +93,10 @@ final class ExpertCache(val slots: Int, experts: Int, parts: Vector[SafeTensors.
     fds.clear()
 
 object ExpertCache:
+  /** MLX_SCALA_EXPERT_TRACE=<file>: every decode step's picks of each layer, one line each (a cache's id, the picks) — for
+   * simulating policies offline */
+  val trace: Option[java.io.Writer] = sys.env.get("MLX_SCALA_EXPERT_TRACE").map(f => java.io.BufferedWriter(java.io.FileWriter(f)))
+  def flushTrace(): Unit = trace.foreach(_.flush())
   /** the reads ahead: one thread, a daemon */
   private val io = java.util.concurrent.Executors.newSingleThreadExecutor { r =>
     val t = Thread(r, "expert-prefetch")
