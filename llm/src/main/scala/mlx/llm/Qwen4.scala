@@ -807,6 +807,16 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
     Mlx.clearCache()
 
 object Qwen4Load:
+  /** the bytes of the n-gram tables in the files: read from the headers alone (nothing aligned or mapped) — they stay on
+   * disk, their rows read by range, so the model's memory is its files minus these (35.2 GB of files, ~22 GB) */
+  def tableBytes(dir: Path): Long =
+    val config = Qwen4Config(Json.fromText(Files.readString(dir.resolve("config.json"))))
+    val tables = Qwen4Names.tables(config).toSet
+    SafeTensors.shards(dir).map(SafeTensors.header).flatMap(_.tensors.collect { case (k, t) if tables(k) =>
+      val Vector(from, to) = t("data_offsets").list.map(_.long): @unchecked
+      to - from
+    }).sum
+
   /** the weights of the trunk, mapped: the n-gram tables, the vision tower and the MTP head left unread */
   def apply(dir: Path, mapped: Boolean = SafeTensors.mappedByDefault, expertSlots: Int = 0): Qwen4 =
     Mlx.init()
