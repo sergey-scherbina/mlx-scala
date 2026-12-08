@@ -172,3 +172,23 @@ import okay.effects.json.Json
       f"taken ${s.taken} of ${s.guessed}")
     s.close()
   model.close()
+
+/** the text's repeats checked (guesses, no draft layer) against plain decode on hot experts, on a prompt that copies a file */
+@main def qwen4HotCopy(slots: Int, guesses: Int, tokens: Int): Unit =
+  val dir = Models.snapshot("mlx-community/Qwen4-35B-A3B-oQ4e-mtp").get
+  val model = Model.load(dir, mapped = true, expertSlots = slots)
+  val chat = Chat.load(dir)
+  val source = Files.readString(Paths.get(sys.props("user.home"), "work", "my", "mlx-scala", "llm", "src", "main",
+    "scala", "mlx", "llm", "PrefixCache.scala"))
+  val prompt = chat.ask("Here is a Scala file. Output the whole file again, unchanged except that the class PrefixCache " +
+    s"is renamed PrefixKeep.\n\n```scala\n$source\n```", Map("enable_thinking" -> false))
+  for (g, label) <- Seq((0, "plain"), (guesses, s"guesses $guesses"), (0, "plain"), (guesses, s"guesses $guesses")) do
+    val s = Session(model, prompt, tokens, chat.stops, guesses = g)
+    s.next()
+    val t1 = System.nanoTime()
+    val rest = Iterator.continually(s.next()).takeWhile(_.isDefined).flatten.toVector
+    val secs = (System.nanoTime() - t1) / 1e9
+    println(f"  slots $slots $label%-11s ${rest.length / secs}%.1f tok/s, passes ${s.passes}, taken ${s.taken} of ${s.guessed}")
+    s.close()
+  model.close()
+

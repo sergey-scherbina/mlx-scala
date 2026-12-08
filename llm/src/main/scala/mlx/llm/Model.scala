@@ -44,6 +44,8 @@ trait Model:
   /** its hot experts changed in place, no step running (0: all of them): whether it could — the model, its prefixes
    * and states unchanged otherwise (no reload) */
   def reslot(slots: Int): Boolean = false
+  /** the hot experts' hits and misses so far (a miss: read from the files) */
+  def expertHits: (Long, Long) = (0L, 0L)
   def close(): Unit
 
 object Model:

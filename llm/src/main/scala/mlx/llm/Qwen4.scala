@@ -316,6 +316,8 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
 
   /** the hot experts a layer now; 0: all of them, mapped */
   override def expertSlots: Int = hotExperts.values.headOption.map(_.slots).getOrElse(0)
+  override def expertHits: (Long, Long) =
+    (hotExperts.values.map(_.hits).sum, hotExperts.values.map(_.misses).sum)
 
   /** HOT EXPERTS CHANGED IN PLACE: `slots` a layer (0: all of them, on the mapped file) — new caches made empty (filled
    * by the next steps' misses), the old closed and their buffers given back. No reload: the weights stay mapped, the
