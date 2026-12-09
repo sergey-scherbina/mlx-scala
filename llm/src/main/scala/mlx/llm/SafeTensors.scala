@@ -42,13 +42,16 @@ object SafeTensors:
       name -> Located(file, h.base + from, to - from, dtype(t("dtype").string), t("shape").list.map(_.int))
     }.toMap
 
-  /** unaligned files aligned where they are (MLX_SCALA_ALIGN=in-place), not copied */
-  def alignInPlace: Boolean = sys.env.get("MLX_SCALA_ALIGN").contains("in-place")
+  /** unaligned files aligned where they are, not copied (a copy only with MLX_SCALA_ALIGN=copy) */
+  def alignInPlace: Boolean = !sys.env.get("MLX_SCALA_ALIGN").contains("copy")
 
   /** the file aligned where it is (the file a link points to: HuggingFace's blob) — written beside it and moved
    * over it, so a reader sees the old file or the new one, whole — and it returned */
   def alignInPlace(path: Path): Path =
-    if !header(path).aligned then
+    // padding the header helps only if the data does not start at a multiple of 64 yet (a tensor that sits odd inside the
+    // file stays odd: MLX copies that one)
+    val h = header(path)
+    if !h.aligned && h.base % 64 != 0 then
       val real = path.toRealPath()
       System.err.println(s"[Info] $path: its tensors sit unaligned — aligned in place, once ($real)")
       realign(real, real)
