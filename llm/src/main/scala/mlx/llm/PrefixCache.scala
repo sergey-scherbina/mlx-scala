@@ -8,12 +8,19 @@ import scala.collection.mutable
  * (Qwen3.5, Qwen3.6) cannot be cut back to a shorter prefix, so a prefix is reused whole or not at all. The least
  * recently used go first when the snapshots hold more than `budget` bytes. With a `store`, kept on disk too: a prefix
  * longer than any in memory is loaded from there */
-final class PrefixCache(val budget: Long = 4L << 30, val store: PrefixStore | Null = null):
+final class PrefixCache(var budget: Long = 4L << 30, val store: PrefixStore | Null = null):
   private final class Entry(val tokens: Array[Int], val snapshot: Model.Snapshot)
   private val entries = mutable.ArrayBuffer.empty[Entry]     // the most recently used last
 
   def size: Int = entries.size
   def bytes: Long = entries.iterator.map(_.snapshot.bytes).sum
+
+  /** the budget smaller (another gateway on the machine needs the memory): the least recently used dropped NOW, not
+   * at the next add. The bytes given back */
+  def trim(): Long =
+    val before = bytes
+    while bytes > budget && entries.size > 1 do entries.remove(0).snapshot.close()
+    before - bytes
 
   /** the longest prefix kept that `prompt` begins with, shorter than it: its length and snapshot */
   def lookup(prompt: Array[Int]): Option[(Int, Model.Snapshot)] =

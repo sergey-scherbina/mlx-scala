@@ -10,6 +10,24 @@ class PrefixCacheSuite extends munit.FunSuite:
   private def msg(role: String, text: String) = Json.obj("role" -> Json.Str(role), "content" -> Json.Str(text))
   private val system = msg("system", "You are a terse assistant. " + "Answer in one short sentence. " * 40)
 
+  test("the budget smaller: the least recently used dropped now, not at the next add"):
+    final class FakeSnap(n: Long) extends Model.Snapshot:
+      var closed = false
+      def bytes: Long = n
+      def close(): Unit = closed = true
+      def tensors(using mlx.Scope): Vector[(String, mlx.Arr)] = Vector.empty
+      def meta: Map[String, String] = Map.empty
+    val c = PrefixCache(12L << 30)
+    val (s1, s2) = (FakeSnap(6L << 30), FakeSnap(6L << 30))
+    c.add(Array(1), s1)
+    c.add(Array(1, 2), s2)
+    assertEquals(c.size, 2)
+    c.budget = 7L << 30
+    assertEquals(c.trim(), 6L << 30)
+    assertEquals(c.size, 1)
+    assert(s1.closed)
+    assert(!s2.closed)
+
   for repo <- Seq("mlx-community/Qwen3-4B-4bit", "mlx-community/Qwen3.5-9B-MLX-4bit") do
     test(s"$repo: a prefix kept, reused, the same tokens"):
       val dir = Models.snapshot(repo)
