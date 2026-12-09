@@ -45,7 +45,10 @@ final class QLinear(w: Arr, scales: Arr, biases: Arr, groupSize: Int, bits: Int)
       dense = Scope(owner)(astype(dequantize(w, scales, biases, groupSize, bits), dtype).eval())
 
 /** A LAYER'S KV CACHE: keys and values of the positions so far, in buffers grown 256 positions at a time; the new
- * positions written in place (`slice_update`), the positions so far a view */
+ * positions written by `slice_update`, the positions so far a view. NOT in place: MLX's SliceUpdate copies the whole
+ * source into a new buffer before writing the slice (its Metal eval does `copy_gpu(in, out)`; it never donates `in`
+ * even when `in.is_donatable`), so every token copies the cache, ~2 GB a row a round at 100k. Removing that needs an
+ * MLX donation patch or a paged cache with its own attention kernel */
 final class KvCache(kvHeads: Int, headDim: Int, snapBits: Int = 0) extends Model.Draft:
   private val own = new Scope
   private var keys: Arr | Null = null
