@@ -134,6 +134,31 @@ class BatchJoinSuite extends munit.FunSuite:
       assert(batch.rounds > 0 && batch.stepped.toDouble / batch.rounds > 1.5)
       model.close()
 
+/** A SESSION ALONE AGAIN after a batch: its guesses come back (the model's drafts do not: the draft layer's state
+ * fell behind while the tokens were fed plainly) */
+class BatchAloneSuite extends munit.FunSuite:
+  override val munitTimeout = scala.concurrent.duration.Duration(10, "min")
+  test("mlx-community/Qwen3-0.6B-4bit: the guesses come back when the other session ends"):
+    val dir = Models.snapshot("mlx-community/Qwen3-0.6B-4bit")
+    assume(dir.isDefined, "mlx-community/Qwen3-0.6B-4bit is not in the HuggingFace cache")
+    val chat = Chat.load(dir.get)
+    val model = Model.load(dir.get, mapped = true)
+    val p = chat.ask("Write a numbered list of ten facts about the Moon.", Map("enable_thinking" -> false))
+    val q = chat.ask("Write a numbered list of ten facts about Mars.", Map("enable_thinking" -> false))
+    val batch = Batch(model)
+    val a = Session(model, p, 80, chat.stops, guesses = 6, batch = batch)
+    for _ <- 0 until 10 do a.next()
+    assert(a.checkingNow, "a guesses alone")
+    val b = Session(model, q, 12, chat.stops, batch = batch)
+    b.next()
+    assert(!a.checkingNow, "a is plain beside b")
+    var open = true
+    while open do b.next() match { case Some(_) => (); case None => open = false }
+    // a's ready tokens first (the rounds with b stepped it too), then a round alone: the guesses back
+    for _ <- 0 until 20 do a.next()
+    assert(a.checkingNow, "a guesses again once alone")
+    model.close()
+
 /** THE PROMPT IN CHUNKS (`prefillStep`): fed 61 tokens a call, the same greedy tokens as fed whole; and fed while
  * another session decodes in the same batch — its chunks between the other's steps — both sessions still their own
  * tokens (to the noise of a batched step) */

@@ -401,11 +401,16 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
   // drafts: those are passes of one sequence), has a pick pending and is not yet due to end
   private var due = false
   private[llm] def done: Boolean = finished
-  /** TURNED PLAIN for a batch (one-way): no more guesses, no more drafts. Guessing leaves a session plain after each
-   * step already (its pick pending, all before it fed); drafting leaves its chosen token (`last`) not yet fed — fed
-   * now by a step, the pick after it pending, the draft layer left (closed with the session) */
+  /** whether guesses are on now (a batch turns them off; alone again, back on) */
+  private[llm] def checkingNow: Boolean = checking
+  /** whether the guesses were on before a batch turned them off */
+  private var wasChecking = false
+  /** TURNED PLAIN for a batch (one-way for the drafts): no more guesses, no more drafts. Guessing leaves a session plain
+   * after each step already (its pick pending, all before it fed); drafting leaves its chosen token (`last`) not yet
+   * fed — fed now by a step, the pick after it pending, the draft layer left (closed with the session) */
   private[llm] def goPlain(): Unit =
     if !finished && port == null then
+      if checking then wasChecking = true
       checking = false
       if drafting then
         drafting = false
@@ -416,6 +421,10 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
             y = step(Scope(carry)(ints(Array(last), 1, 1)))
             fedMore(Array(last))
           else due = true
+  /** TURNED BACK to its own passes when it is alone again: the guesses (their state is the text: nothing to catch up
+   * with); the model's drafts not (the draft layer's state fell behind the tokens fed plainly while it was off) */
+  private[llm] def goSpec(): Unit =
+    if !finished && port == null && wasChecking then checking = true
   private[llm] def member: Boolean =
     port == null && !checking && !drafting && !finished && !due && y != null
   /** its pending pick [1, 1] — the input of the round's step — and the state it is fed to */
@@ -484,7 +493,7 @@ final class Batch(model: Model):
   var stepped = 0L
   def join(s: Session): Unit = sessions += s
   /** every session on the model, from its start: with two or more alive, those still guessing or drafting turn
-   * plain and join the rounds */
+   * plain and join the rounds; alone again, a session's guesses come back */
   def leave(s: Session): Unit = sessions -= s
   def size: Int = sessions.size
 
@@ -508,3 +517,5 @@ final class Batch(model: Model):
     rounds += 1
     stepped += going.length
     members.foreach(s => s.settle(nexts.getOrElse(s, null)))
+    // alone again: the guesses come back for the next call (not for this round: a checking session is no member)
+    if alive.size == 1 then alive.foreach(_.goSpec())
