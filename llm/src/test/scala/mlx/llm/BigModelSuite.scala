@@ -1,0 +1,44 @@
+package mlx.llm
+
+import java.nio.file.{Files, Path}
+
+class BigModelSuite extends munit.FunSuite:
+  /** a directory with 9 KB of "weights", the limit 1 KB (as GB), the lock a file of its own */
+  private def withDir[A](f: Path => A): A =
+    val dir = Files.createTempDirectory("big")
+    Files.write(dir.resolve("m.safetensors"), new Array[Byte](9 * 1024))
+    sys.props("okay.big.gb") = "0.000001"
+    sys.props("mlx.scala.big.lock") = dir.resolve("big.lock").toString
+    try f(dir) finally { sys.props.remove("okay.big.gb"); sys.props.remove("mlx.scala.big.lock") }
+
+  test("under the limit: no lock") {
+    withDir { dir =>
+      sys.props("okay.big.gb") = "1"
+      BigModel.acquire(dir, "small")
+      assert(!Files.exists(BigModel.lockFile))
+    }
+  }
+
+  test("over it: the lock is a file, shared within the process, gone with the last close") {
+    withDir { dir =>
+      val a = BigModel.acquire(dir, "first")
+      assert(BigModel.holder.exists(_.endsWith("first")))
+      val b = BigModel.acquire(dir, "second")
+      a.close(); a.close()
+      assert(Files.exists(BigModel.lockFile), "the second still holds it")
+      b.close()
+      assert(!Files.exists(BigModel.lockFile))
+    }
+  }
+
+  test("held by a live process: refused, naming it; by one that is gone: taken over") {
+    withDir { dir =>
+      Files.writeString(BigModel.lockFile, "1 live-model\n")  // pid 1 lives
+      val e = intercept[IllegalStateException](BigModel.acquire(dir, "mine"))
+      assert(e.getMessage.contains("live-model"), e.getMessage)
+      Files.writeString(BigModel.lockFile, "99999999 gone-model\n")
+      val h = BigModel.acquire(dir, "mine")
+      assert(BigModel.holder.exists(_.endsWith("mine")))
+      h.close()
+    }
+  }
