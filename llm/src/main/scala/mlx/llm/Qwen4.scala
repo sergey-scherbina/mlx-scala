@@ -753,6 +753,42 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
     val x = ples.get(i).fold(x0)(p => add(x0, p(x0, ids, state.ple(i))))
     block(blocks(i), x, state.caches(i), state.index.getOrElse(i, null))
 
+  // A BATCHED DECODE STEP (`stepMany`): one token of each of B sequences. What a step spends its time on — the
+  // hyper-connections, the streams' back-writes, the experts (one pass over the B rows' picks) — runs on the B rows
+  // at once; what is a sequence's own — its PLE history, its attention's cache and indexer, its linear state — row by row
+  private def rowOf(t: Arr, r: Int)(using Scope): Arr = slice(t, Seq(0, r, 0), Seq(1, r + 1, t.dim(2)))
+
+  private def layerMany(i: Int, x0: Arr, sts: Seq[Qwen4State], toks: Array[Int])(using Scope): Arr =
+    val l = blocks(i)
+    val b = sts.length
+    val x = ples.get(i).fold(x0) { p =>
+      add(x0, concatenate((0 until b).map(r => p(rowOf(x0, r), Array(toks(r)), sts(r).ple(i))), 1))
+    }
+    val (mixed, gate) = l.attnHyper(x)
+    val branch = concatenate((0 until b).map { r =>
+      val m = rowOf(mixed, r)
+      sts(r).caches(i) match
+        case s: LinearState => linearAttention(l, m, s)
+        case c: KvCache => attention(l, m, c, sts(r).index(i))
+    }, 1)
+    val a = back(x, branch, gate.nn)
+    val (mixed2, gate2) = l.mlpHyper(a)
+    back(a, moe(l, mixed2), gate2.nn)
+
+  override def stepMany(ids: Arr, states: Seq[Model.State])(using s: Scope): Arr =
+    if states.length == 1 then super.stepMany(ids, states)
+    else
+      val sts = states.map(_.asInstanceOf[Qwen4State])
+      val toks = ids.toInts
+      var x = Scope(s)(embedStreams(ints(toks, 1, toks.length)))
+      for i <- 0 until layers do
+        val prev = x
+        x = Scope(s)(layerMany(i, prev, sts, toks))
+        s.release(prev)
+      val out = Scope(s)(lmHead(mixed(x)))
+      s.release(x)
+      out
+
   /** a layer's attention (or linear) and experts on the streams x, its cache and indexer moved on */
   private def block(l: Layer, x: Arr, cache: LinearState | KvCache, index: IndexState | Null)(using Scope): Arr =
     val (mixed, gate) = stage("attnHyper")(l.attnHyper(x))

@@ -303,3 +303,90 @@ import okay.effects.json.Json
     model.prune(counts.zipWithIndex.map((c, l) => l -> c.zipWithIndex.sortBy(_._1).take(k).map(_._2)).toMap)
     judge(f"pruned ${100 * frac}%.0f%% ($k a layer)")
   model.close()
+
+/** where a DECODE step's time goes (Qwen4.profile: a wait after each stage, so slower than real) */
+@main def qwen4DecodeProfile(tokens: Int): Unit =
+  val dir = Models.snapshot("mlx-community/Qwen4-35B-A3B-oQ4e-mtp").get
+  val chat = Chat.load(dir)
+  val model = Model.load(dir, mapped = true)
+  val prompt = chat.ask("Explain how a B-tree works, in detail.", Map("enable_thinking" -> false))
+  Session(model, prompt, 10, chat.stops).tap(s => Iterator.continually(s.next()).takeWhile(_.isDefined).foreach(_ => ())).close()
+  Qwen4.profile = true
+  Qwen4.spent.clear()
+  val s = Session(model, prompt, tokens, chat.stops)
+  s.next()
+  Qwen4.spent.clear()
+  val t = System.nanoTime()
+  val n = Iterator.continually(s.next()).takeWhile(_.isDefined).size
+  val total = (System.nanoTime() - t) / 1e9
+  s.close()
+  println(f"decode $n tokens: ${total / n * 1000}%.1f ms a token")
+  Qwen4.spent.toSeq.sortBy(-_._2).foreach((k, v) => println(f"  $k%-10s ${v / 1e6 / n}%7.2f ms a token  ${100.0 * v / 1e9 / total}%5.1f%%"))
+  model.close()
+
+/** Qwen4's batched decode: `n` sessions on different prompts through one `Batch`, against each alone (greedy, no draft
+ * layer: a batch is plain): the tokens equal as far as near-ties allow, and the speed — each alone, then all together */
+@main def qwen4Batch(n: Int, tokens: Int): Unit =
+  val dir = Models.snapshot("mlx-community/Qwen4-35B-A3B-oQ4e-mtp").get
+  val chat = Chat.load(dir)
+  val model = Model.load(dir, mapped = true)
+  val root = Paths.get(sys.props("user.home"), "work", "my", "mlx-scala", "llm", "src", "main", "scala", "mlx", "llm")
+  val prompts = Seq("Generate.scala", "PrefixCache.scala", "Qwen3.scala", "Chat.scala", "Model.scala", "Mtp.scala").take(n).map { f =>
+    chat.ask(s"Explain what this Scala code does.\n\n```scala\n${Files.readString(root.resolve(f)).take(2500)}\n```",
+      Map("enable_thinking" -> false)) }
+  def alone(p: Array[Int]): (Vector[Int], Double) =
+    val s = Session(model, p, tokens, chat.stops)
+    s.next()
+    val t = System.nanoTime()
+    val rest = Iterator.continually(s.next()).takeWhile(_.isDefined).flatten.toVector
+    s.close()
+    (rest, rest.length / ((System.nanoTime() - t) / 1e9))
+  alone(prompts.head) // warm
+  val refs = prompts.map(alone)
+  println(f"alone: ${refs.map(_._2).map(x => f"$x%.1f").mkString(", ")} tok/s")
+  val batch = Batch(model)
+  val ss = prompts.map(p => Session(model, p, tokens, chat.stops, batch = batch))
+  ss.foreach(_.next()) // each past its first token (prefill done)
+  val t = System.nanoTime()
+  val outs = Array.fill(n)(Vector.newBuilder[Int])
+  var live = ss.indices.toSet
+  while live.nonEmpty do
+    for i <- live.toSeq do
+      ss(i).next() match
+        case Some(tok) => outs(i) += tok
+        case None => live -= i
+  val secs = (System.nanoTime() - t) / 1e9
+  val got = outs.map(_.result())
+  println(f"batched ($n): ${got.map(_.length).sum / secs}%.1f tok/s in all; ${batch.stepped.toDouble / batch.rounds}%.2f a round")
+  for i <- 0 until n do
+    val same = refs(i)._1.zip(got(i)).takeWhile((a, b) => a == b).length
+    println(s"  session $i: equal to alone for $same of ${refs(i)._1.length} tokens")
+  ss.foreach(_.close())
+  model.close()
+
+/** one batched step against the same step of each sequence alone, from copies of the same states: the largest logit
+ * difference and whether the picks agree — `sbt "llmJVM/Test/runMain mlx.llm.qwen4BatchExact"` */
+@main def qwen4BatchExact(): Unit =
+  import mlx.*
+  val dir = Models.snapshot("mlx-community/Qwen4-35B-A3B-oQ4e-mtp").get
+  val chat = Chat.load(dir)
+  val model = Model.load(dir, mapped = true).asInstanceOf[Qwen4]
+  val root = Paths.get(sys.props("user.home"), "work", "my", "mlx-scala", "llm", "src", "main", "scala", "mlx", "llm")
+  given Scope = new Scope
+  val prompts = Seq("Generate.scala", "Chat.scala", "Model.scala").map { f =>
+    chat.ask(s"Explain.\n\n```scala\n${Files.readString(root.resolve(f)).take(2500)}\n```", Map("enable_thinking" -> false)) }
+  val states = prompts.map { p =>
+    val st = model.newState()
+    model.logits(Mlx.ints(p.dropRight(1), 1, p.length - 1), st).eval()
+    st
+  }
+  val copies = states.map(st => model.restore(st.snapshot()))
+  val ids = prompts.map(_.last)
+  val many = model.stepMany(Mlx.ints(ids.toArray, 1, ids.length), states).toFloats
+  val v = model.config.vocab
+  for r <- ids.indices do
+    val one = model.logits(Mlx.ints(Array(ids(r)), 1, 1), copies(r)).toFloats
+    val row = many.slice(r * v, (r + 1) * v)
+    val d = one.zip(row).map((a, b) => math.abs(a - b)).max
+    println(f"  row $r: max |Δlogit| $d%.3f, picks ${one.indexOf(one.max)} / ${row.indexOf(row.max)}")
+  model.close()
