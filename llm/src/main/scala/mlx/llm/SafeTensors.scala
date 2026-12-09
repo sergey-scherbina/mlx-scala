@@ -19,8 +19,8 @@ import mlx.*
  * in-place: written beside it, then moved over it — HuggingFace's blob itself, readable as before by any reader,
  * no disk spent), else as a COPY written once under MLX_SCALA_ALIGNED, else ~/.cache/mlx-scala/aligned */
 object SafeTensors:
-  /** mapped when nothing says otherwise: MLX_SCALA_MMAP=1 */
-  def mappedByDefault: Boolean = sys.env.get("MLX_SCALA_MMAP").contains("1")
+  /** mapped unless MLX_SCALA_MMAP=0: the file's pages are shared by every process that loads the same model */
+  def mappedByDefault: Boolean = !sys.env.get("MLX_SCALA_MMAP").contains("0")
 
   def shards(dir: Path): Vector[Path] =
     Files.list(dir).toArray.map(_.asInstanceOf[Path]).filter(_.toString.endsWith(".safetensors")).sorted.toVector
