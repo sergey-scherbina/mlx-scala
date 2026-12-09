@@ -207,6 +207,9 @@ object Qwen4:
   val chunk = 512
   /** the time of each stage of a layer, summed (nanoseconds), with a wait after each: `profile` on */
   @volatile var profile = false
+  /** the picks of each layer's experts counted over every pass (prefill and decode), `[layer][expert]` — for choosing
+   * experts to prune; null: not counting (a counting pass waits for the picks on the host) */
+  @volatile var routingCounts: Array[Array[Long]] | Null = null
   val spent = scala.collection.mutable.LinkedHashMap.empty[String, Long]
   /** whether a checkpoint is Qwen4's: its model_type */
   def is(dir: Path): Boolean =
@@ -318,6 +321,18 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
   override def expertSlots: Int = hotExperts.values.headOption.map(_.slots).getOrElse(0)
   override def expertHits: (Long, Long) =
     (hotExperts.values.map(_.hits).sum, hotExperts.values.map(_.misses).sum)
+
+  // THE EXPERTS PRUNED: a layer's gates multiplied by this [1, 1, experts] mask (1 kept, 0 pruned) before the picks
+  @volatile private var pruneMask: Map[Int, Arr] = Map.empty
+  /** the experts of each layer named dropped (`dropped(layer)`: their indices): never picked from now on — the weights
+   * stay in memory (a measurement of the quality; cutting them from the files is another step) */
+  def prune(dropped: Map[Int, Array[Int]]): Unit =
+    given Scope = own
+    pruneMask = dropped.filter(_._2.nonEmpty).map { (layer, es) =>
+      val m = Array.fill(experts)(1f)
+      es.foreach(m(_) = 0f)
+      layer -> astype(floats(m, 1, 1, experts), Dtype.BFloat16).eval()
+    }
 
   /** HOT EXPERTS CHANGED IN PLACE: `slots` a layer (0: all of them, on the mapped file) — new caches made empty (filled
    * by the next steps' misses), the old closed and their buffers given back. No reload: the weights stay mapped, the
@@ -515,9 +530,14 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
   /** the experts' mixture on x [1, n, H] */
   private def moe(l: Layer, x: Arr)(using Scope): Arr =
     val n = x.dim(1)
-    val gates = softmax(matmul(x, transpose(l.router, 1, 0)), -1)
+    val gates0 = softmax(matmul(x, transpose(l.router, 1, 0)), -1)
+    // PRUNED experts (`prune`): their gates zero, the rest renormalised below as the picks' scores are
+    val gates = pruneMask.get(l.i).fold(gates0)(m => multiply(gates0, m))
     val inds = slice(argpartition(gates, experts - expertsPerToken, -1), Seq(0, 0, experts - expertsPerToken),
       Seq(1, n, experts))
+    if Qwen4.routingCounts != null then
+      val c = Qwen4.routingCounts.nn(math.min(l.i, layers - 1))
+      inds.toInts.foreach(e => c(e) += 1)
     val s0 = takeAlong(gates, inds, -1)
     val scores = divide(s0, sum(s0, -1, keepdims = true))
     type Q = (Arr, Arr, Arr, Int, Int)

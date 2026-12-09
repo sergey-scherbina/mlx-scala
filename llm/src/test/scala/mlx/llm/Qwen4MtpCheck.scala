@@ -1,6 +1,7 @@
 package mlx.llm
 
 import java.nio.file.{Files, Paths}
+import scala.util.chaining.*
 import okay.effects.json.Json
 
 /** QWEN4'S DRAFT LAYER (`mtp.*`) on the real model: a greedy answer with drafts must equal the plain one token for
@@ -208,4 +209,97 @@ import okay.effects.json.Json
   ExpertCache.flushTrace()
   val (h, m) = model.expertHits
   println(f"trace written; live LRU hit rate ${100.0 * h / (h + m)}%.1f%% ($h hits, $m misses)")
+  model.close()
+
+/** where a prefill's time goes at a context length (Qwen4.profile: a wait after each stage, so slower than real) */
+@main def qwen4PrefillProfile(n: Int): Unit =
+  val dir = Models.snapshot("mlx-community/Qwen4-35B-A3B-oQ4e-mtp").get
+  val model = Model.load(dir, mapped = true)
+  val unit = Array.tabulate(997)(i => (i * 7919) % 150000 + 1000)
+  val prompt = Array.tabulate(n)(i => unit(i % unit.length))
+  Session(model, prompt.take(600), 1, _ => false).tap(_.next()).close() // warm
+  Qwen4.profile = true
+  Qwen4.spent.clear()
+  val t = System.nanoTime()
+  val s = Session(model, prompt, 1, _ => false)
+  s.next()
+  s.close()
+  val total = (System.nanoTime() - t) / 1e9
+  println(f"prefill $n: $total%.1f s")
+  Qwen4.spent.toSeq.sortBy(-_._2).foreach((k, v) => println(f"  $k%-10s ${v / 1e9}%7.2f s  ${100.0 * v / 1e9 / total}%5.1f%%"))
+  model.close()
+
+/** EXPERTS THAT WORK NEVER USES, cut: the routing counted over a training set of prompts (Scala files of our projects,
+ * two kinds of task), the rarest fraction of each layer's experts pruned, and a HELD-OUT set judged: the unpruned model's
+ * greedy answers fed back (teacher forcing), the share of tokens the pruned model would also pick, and its mean
+ * log-probability of them. `sbt "llmJVM/Test/runMain mlx.llm.qwen4Prune 36 12 100"` (train, held, tokens) */
+@main def qwen4Prune(train: Int, held: Int, tokens: Int): Unit =
+  import mlx.*
+  val dir = Models.snapshot("mlx-community/Qwen4-35B-A3B-oQ4e-mtp").get
+  val chat = Chat.load(dir)
+  val model = Model.load(dir, mapped = true).asInstanceOf[Qwen4]
+  val home = Paths.get(sys.props("user.home"), "work", "my")
+  import scala.jdk.CollectionConverters.*
+  val roots = Seq("okay-scala", "okay-simple", "okay-store", "okay-serverless", "okay-faces", "okay-ui", "okay-guard",
+    "okay-agent", "okay-llm", "okay-mlx", "okay-cardano", "okay-facts", "symdex", "okay-datalog", "mlx-scala")
+    .map(home.resolve).filter(Files.isDirectory(_))
+  val files = roots.flatMap(r => Files.walk(r).iterator.asScala.toVector).filter(p => p.toString.endsWith(".scala") &&
+    Files.isRegularFile(p) && !p.toString.contains("/target/") && !p.toString.contains("/.") && Files.size(p) > 6000)
+    .sortBy(_.toString)
+  val shuffled = scala.util.Random(5).shuffle(files)
+  println(s"${files.size} files; train $train, held $held")
+  def promptOf(f: java.nio.file.Path, kind: Int): Array[Int] =
+    val src = Files.readString(f).take(5500)
+    val task = if kind == 0 then "Review this Scala code and point out problems." else "Rewrite this Scala code more simply, keeping behaviour."
+    chat.ask(s"$task\n\n```scala\n$src\n```", Map("enable_thinking" -> false))
+  def generate(p: Array[Int]): Array[Int] =
+    val s = Session(model, p, tokens, _ => false)
+    val out = Iterator.continually(s.next()).takeWhile(_.isDefined).flatten.toArray
+    s.close()
+    out
+  // the counts kept in a file (QWEN4_COUNTS), a rerun does not count again
+  val countsFile = Paths.get(sys.env.getOrElse("QWEN4_COUNTS", "/tmp/qwen4-counts.txt"))
+  val counts: Array[Array[Long]] =
+    if Files.exists(countsFile) then Files.readAllLines(countsFile).toArray.map(l => l.toString.split(' ').map(_.toLong))
+    else
+      Qwen4.routingCounts = Array.fill(model.config.layers)(new Array[Long](model.config.experts))
+      for (f, i) <- shuffled.take(train).zipWithIndex do
+        generate(promptOf(f, i % 2))
+        if (i + 1) % 12 == 0 then println(s"  counted ${i + 1} of $train")
+      val c = Qwen4.routingCounts.nn
+      Qwen4.routingCounts = null
+      Files.writeString(countsFile, c.map(_.mkString(" ")).mkString("\n"))
+      c
+  val total = counts.map(_.sum).sum
+  val e = model.config.experts
+  println(f"routing counted: $total picks; mean share of the top 25%% of experts ${counts.map(c => c.sorted.reverse.take(e / 4).sum.toDouble / c.sum).sum / counts.length}%.2f")
+  val heldSet = shuffled.drop(train).take(held).zipWithIndex.map((f, i) => { val p = promptOf(f, i % 2); (p, generate(p)) })
+  println(s"held-out answers made: ${heldSet.map(_._2.length).sum} tokens")
+  def judge(label: String): Unit =
+    var agree = 0; var n = 0; var logp = 0.0
+    for (p, out) <- heldSet do
+      given Scope = new Scope
+      val st = model.newState()
+      val ids = p ++ out
+      var at = 0
+      while at < p.length - 1 do
+        val m = math.min(512, p.length - 1 - at)
+        model.logits(Mlx.ints(ids.slice(at, at + m), 1, m), st).eval()
+        at += m
+      val rows = model.logitsAll(Mlx.ints(ids.slice(p.length - 1, p.length - 1 + out.length), 1, out.length), st).toFloats
+      val v = model.config.vocab
+      for j <- out.indices do
+        val row = rows.slice(j * v, (j + 1) * v)
+        val top = row.indexOf(row.max)
+        if top == out(j) then agree += 1
+        val lse = row.max + math.log(row.map(x => math.exp(x - row.max)).sum)
+        logp += row(out(j)) - lse
+        n += 1
+      st.close()
+    println(f"  $label%-22s agree ${100.0 * agree / n}%.1f%%  mean log-prob ${logp / n}%.4f")
+  judge("unpruned")
+  for frac <- Seq(0.2, 0.3, 0.4, 0.5) do
+    val k = (e * frac).toInt
+    model.prune(counts.zipWithIndex.map((c, l) => l -> c.zipWithIndex.sortBy(_._1).take(k).map(_._2)).toMap)
+    judge(f"pruned ${100 * frac}%.0f%% ($k a layer)")
   model.close()
