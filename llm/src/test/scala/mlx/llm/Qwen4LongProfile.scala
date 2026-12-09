@@ -12,7 +12,7 @@ import mlx.*
   val prompt = Array.tabulate(n)(i => if i < 8 then 1000 + i else unit(i % unit.length))
   val s = Session(model, prompt, 2, _ => false)
   val t0 = System.nanoTime()
-  while s.prefillAt < n - 600 && s.prefillStep(2048) do ()
+  while s.prefillAt < n - 700 && s.prefillStep(math.min(2048, n - 700 - math.max(0, s.prefillAt))) do ()
   println(f"prefill to ${s.prefillAt}: ${(System.nanoTime() - t0) / 1e9}%.0f s")
   def report(title: String): Unit =
     val total = Qwen4.spent.values.sum / 1e6
