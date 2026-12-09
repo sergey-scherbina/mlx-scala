@@ -125,6 +125,8 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
   private var at = -1
   private var points: Seq[Int] = Nil
   private var checkpoint: Array[Int] | Null = null
+  // chunks fed since the cache was last looked at: another session may have computed a longer prefix by now
+  private var chunksFed = 0
 
   /** where the prompt ahead of `from` is checkpointed: every `Session.checkpointEvery` tokens (a prompt of
    * 100k tokens cut off at 80k — a client gone, a memory reload — continues from its latest place, not from 0) */
@@ -152,6 +154,19 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
         at = reused.fold(0)(_._1)
         cached = at
         points = (marks.filter(m => m > at && m < prompt.length) ++ checkpoints(at)).distinct.sorted
+        chunksFed = 0
+      // ANOTHER SESSION may have computed a longer prefix since this one began (two agents, one system prompt): at a
+      // chunk boundary adopt it - the state replaced, the work after it done again from there, the cached count its
+      if cache != null && chunksFed > 0 && chunksFed % Session.relookEvery == 0 then
+        cache.nn.lookup(prompt) match
+          case Some((m, snap)) if m > at =>
+            val old = state.nn
+            state = model.restore(snap)
+            old.close()
+            at = m
+            cached = m
+            points = (marks.filter(m2 => m2 > at && m2 < prompt.length) ++ checkpoints(at)).distinct.sorted
+          case _ => ()
       if prompt.length - at > 1 then
         val next = points.find(_ > at).getOrElse(Int.MaxValue)
         val m = math.min(math.min(math.max(1, chunk), prompt.length - at - 1), next - at)
@@ -162,6 +177,7 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
           model.draft(h, Mlx.ints(prompt.slice(at + 1, at + m + 1), 1, m), draftState.nn).eval()
         }
         at += m
+        chunksFed += 1
         if at == next && cache != null then
           val mark = marks.contains(at)
           cache.nn.add(prompt.take(at), state.nn.snapshot(), durable = marks.headOption.contains(at))
@@ -461,6 +477,10 @@ object Session:
    * MLX_SCALA_LOOKUP_MIN, 6 */
   @volatile var lookupMin: Int = sys.env.get("MLX_SCALA_LOOKUP_MIN").flatMap(_.toIntOption).getOrElse(6)
   @volatile var lookupMax: Int = sys.env.get("MLX_SCALA_LOOKUP_MAX").flatMap(_.toIntOption).getOrElse(8)
+  /** a prompt's chunks between two looks for a longer prefix another session may have computed
+   * (MLX_SCALA_RELOOK_EVERY, 8): a lookup scans the cache's entries, so not every chunk */
+  @volatile var relookEvery: Int =
+    math.max(1, sys.env.get("MLX_SCALA_RELOOK_EVERY").flatMap(_.toIntOption).getOrElse(8))
   /** a prompt's tokens a pass */
   val chunk = 2048
   /** a long prompt's state kept every this many tokens (MLX_SCALA_CHECKPOINT; 0: never) */
