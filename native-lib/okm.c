@@ -195,6 +195,11 @@ void* okm_rope(void* x, int dims, int traditional, float base, float scale, int 
   RET(mlx_fast_rope(&r, A(x), dims, traditional, (mlx_optional_float){.value = base, .has_value = true}, scale, offset,
     (mlx_array){0}, S));
 }
+// RoPE with an array of offsets: x [B, H, L, D] and offset [B] (or one for all): row b rotated from position offset[b]
+void* okm_rope_dynamic(void* x, int dims, int traditional, float base, float scale, void* offset) {
+  RET(mlx_fast_rope_dynamic(&r, A(x), dims, traditional, (mlx_optional_float){.value = base, .has_value = true}, scale,
+    A(offset), (mlx_array){0}, S));
+}
 // `causal` 1: the causal mask; else none
 void* okm_sdpa(void* q, void* k, void* v, float scale, int causal) {
   RET(mlx_fast_scaled_dot_product_attention(&r, A(q), A(k), A(v), scale, causal ? "causal" : "", (mlx_array){0},

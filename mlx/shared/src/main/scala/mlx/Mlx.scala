@@ -199,6 +199,10 @@ object Mlx:
   def rmsNorm(x: Arr, weight: Arr, eps: Float)(using s: Scope): Arr = s.own(Okm.rmsNorm(x.h, weight.h, eps))
   def rope(x: Arr, dims: Int, traditional: Boolean, base: Float, scale: Float, offset: Int)(using s: Scope): Arr =
     s.own(Okm.rope(x.h, dims, traditional, base, scale, offset))
+  /** RoPE with a position for each row of the batch: x [B, H, L, D], `offsets` [B] (Int32): row b is rotated from
+   * position offsets(b) (one array for all B rows is `rope` with a scalar offset) */
+  def ropeDynamic(x: Arr, dims: Int, traditional: Boolean, base: Float, scale: Float, offsets: Arr)(using s: Scope): Arr =
+    s.own(Okm.ropeDynamic(x.h, dims, traditional, base, scale, offsets.h))
   /** softmax(q·kᵀ·scale)·v over [batch, heads, length, head_dim]; the causal mask when asked */
   def attention(q: Arr, k: Arr, v: Arr, scale: Float, causal: Boolean)(using s: Scope): Arr =
     s.own(Okm.sdpa(q.h, k.h, v.h, scale, causal))

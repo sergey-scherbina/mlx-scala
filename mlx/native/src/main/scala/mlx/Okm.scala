@@ -85,6 +85,7 @@ private object C:
       tValues: Ptr[CInt], nT: CInt, outs: Ptr[Long]): CInt = extern
   def okm_rms_norm(x: Long, w: Long, eps: CFloat): Long = extern
   def okm_rope(x: Long, dims: CInt, traditional: CInt, base: CFloat, scale: CFloat, offset: CInt): Long = extern
+  def okm_rope_dynamic(x: Long, dims: CInt, traditional: CInt, base: CFloat, scale: CFloat, offset: Long): Long = extern
   def okm_sdpa(q: Long, k: Long, v: Long, scale: CFloat, causal: CInt): Long = extern
   def okm_sdpa_mask(q: Long, k: Long, v: Long, scale: CFloat, mask: Long): Long = extern
   def okm_load_open(path: CString): Long = extern
@@ -206,6 +207,8 @@ private[mlx] object Okm:
   def rmsNorm(x: Long, w: Long, eps: Float): Long = C.okm_rms_norm(x, w, eps)
   def rope(x: Long, dims: Int, traditional: Boolean, base: Float, scale: Float, offset: Int): Long =
     C.okm_rope(x, dims, if traditional then 1 else 0, base, scale, offset)
+  def ropeDynamic(x: Long, dims: Int, traditional: Boolean, base: Float, scale: Float, offsets: Long): Long =
+    C.okm_rope_dynamic(x, dims, if traditional then 1 else 0, base, scale, offsets)
   def sdpa(q: Long, k: Long, v: Long, scale: Float, causal: Boolean): Long =
     C.okm_sdpa(q, k, v, scale, if causal then 1 else 0)
   def sdpaMask(q: Long, k: Long, v: Long, scale: Float, mask: Long): Long = C.okm_sdpa_mask(q, k, v, scale, mask)

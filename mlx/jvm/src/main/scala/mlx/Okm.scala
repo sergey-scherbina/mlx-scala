@@ -104,6 +104,7 @@ private[mlx] object Okm:
   private val hQuantize = fn("okm_quantize", I, J, I, I, J)
   private val hRmsNorm = fn("okm_rms_norm", J, J, J, F)
   private val hRope = fn("okm_rope", J, J, I, I, F, F, I)
+  private val hRopeDynamic = fn("okm_rope_dynamic", J, J, I, I, F, F, J)
   private val hSdpa = fn("okm_sdpa", J, J, J, J, F, I)
   private val hSdpaMask = fn("okm_sdpa_mask", J, J, J, J, F, J)
   private val hLoadOpen = fn("okm_load_open", J, J)
@@ -257,6 +258,8 @@ private[mlx] object Okm:
   def rmsNorm(x: Long, w: Long, eps: Float): Long = hRmsNorm.invokeExact(x, w, eps)
   def rope(x: Long, dims: Int, traditional: Boolean, base: Float, scale: Float, offset: Int): Long =
     hRope.invokeExact(x, dims, if traditional then 1 else 0, base, scale, offset)
+  def ropeDynamic(x: Long, dims: Int, traditional: Boolean, base: Float, scale: Float, offsets: Long): Long =
+    hRopeDynamic.invokeExact(x, dims, if traditional then 1 else 0, base, scale, offsets)
   def sdpa(q: Long, k: Long, v: Long, scale: Float, causal: Boolean): Long =
     hSdpa.invokeExact(q, k, v, scale, if causal then 1 else 0)
 
