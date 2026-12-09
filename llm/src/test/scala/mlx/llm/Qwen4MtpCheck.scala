@@ -390,3 +390,35 @@ import okay.effects.json.Json
     val d = one.zip(row).map((a, b) => math.abs(a - b)).max
     println(f"  row $r: max |Δlogit| $d%.3f, picks ${one.indexOf(one.max)} / ${row.indexOf(row.max)}")
   model.close()
+
+/** WHAT A CONTEXT COSTS: MLX's active memory before a prompt, the highest seen (sampled every 20 ms) while it is
+ * prefilled, and after it with the session open (its KV caches, linear states, indexer keys), then a decode step's
+ * rise — `sbt "llmJVM/Test/runMain mlx.llm.qwen4Context 32000,100000"` */
+@main def qwen4Context(sizes: String): Unit =
+  import mlx.*
+  val dir = Models.snapshot("mlx-community/Qwen4-35B-A3B-oQ4e-mtp").get
+  val model = Model.load(dir, mapped = true)
+  def gb(b: Long) = f"${b / 1e9}%.2f"
+  println(s"after load: active ${gb(Mlx.activeMemory)} cache ${gb(Mlx.cacheMemory)}")
+  val unit = Array.tabulate(997)(i => (i * 7919) % 150000 + 1000)
+  for n <- sizes.split(",").map(_.trim.toInt) do
+    Mlx.clearCache()
+    val base = Mlx.activeMemory
+    @volatile var top = 0L
+    @volatile var run = true
+    val sampler = new Thread(() => while run do { top = math.max(top, Mlx.activeMemory + Mlx.cacheMemory); Thread.sleep(20) })
+    sampler.setDaemon(true); sampler.start()
+    val t = System.nanoTime()
+    val s = Session(model, Array.tabulate(n)(i => unit(i % unit.length)), 4, _ => false)
+    s.next()
+    run = false; sampler.join()
+    val secs = (System.nanoTime() - t) / 1e9
+    val open = Mlx.activeMemory
+    println(f"$n tokens: prefill $secs%.0f s; before ${gb(base)}, highest during ${gb(top)} (+${gb(top - base)}), " +
+      f"open after ${gb(open)} (+${gb(open - base)} = the context's own), cache ${gb(Mlx.cacheMemory)}")
+    s.next()
+    println(f"   after a decode step: active ${gb(Mlx.activeMemory)}")
+    s.close()
+    Mlx.clearCache()
+    println(f"   closed: active ${gb(Mlx.activeMemory)}")
+  model.close()

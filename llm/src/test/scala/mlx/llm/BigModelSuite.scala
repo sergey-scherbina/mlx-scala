@@ -42,3 +42,46 @@ class BigModelSuite extends munit.FunSuite:
       h.close()
     }
   }
+
+  test("a batch process does not take a big model beside an interactive one used lately; later it may") {
+    withDir { dir =>
+      BigModel.beat()
+      val e = intercept[IllegalStateException](BigModel.acquire(dir, "bench"))
+      assert(e.getMessage.contains("interactive gateway was used"), e.getMessage)
+      Files.writeString(BigModel.beatFile, (System.currentTimeMillis() - 3600_000L).toString)  // an hour ago
+      BigModel.acquire(dir, "bench").close()
+    }
+  }
+
+  test("an interactive process asks a batch holder to leave and takes the lock; a live interactive holder is not touched") {
+    withDir { dir =>
+      val sleeper = new ProcessBuilder("/bin/sleep", "60").start()
+      try
+        Files.writeString(BigModel.lockFile, s"${sleeper.pid} batch bench-run\n")
+        sys.props("mlx.scala.big.role") = "interactive"
+        val h = BigModel.acquire(dir, "gateway")
+        assert(!sleeper.isAlive, "the batch holder was asked to leave")
+        assert(BigModel.holder.exists(_.contains("interactive gateway")), BigModel.holder.toString)
+        h.close()
+        // another interactive holder (a live process) is never preempted
+        val other = new ProcessBuilder("/bin/sleep", "60").start()
+        try
+          Files.writeString(BigModel.lockFile, s"${other.pid} interactive other\n")
+          intercept[IllegalStateException](BigModel.acquire(dir, "gateway2"))
+          assert(other.isAlive)
+        finally other.destroy()
+      finally { sys.props.remove("mlx.scala.big.role"); sleeper.destroy() }
+    }
+  }
+
+  test("the same model in another live process shares the lock; closing gives back only this process's line") {
+    withDir { dir =>
+      Files.writeString(BigModel.lockFile, "1 same-model\n")
+      val h = BigModel.acquire(dir, "same-model")
+      assertEquals(BigModel.lockFile.toFile.length > 0, true)
+      assertEquals(Files.readAllLines(BigModel.lockFile).size, 2)
+      h.close()
+      assertEquals(Files.readString(BigModel.lockFile).trim, "1 same-model")
+
+    }
+  }

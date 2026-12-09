@@ -2,12 +2,20 @@ package mlx.llm
 
 import java.nio.file.{Files, Path, StandardOpenOption}
 
-/** ONE BIG MODEL AT A TIME on a machine: two processes with a 20 GB model each page each other (a swap of 45 of 46 GB,
+/** ONE BIG MODEL AT A TIME, A PERSON'S FIRST. A process is `interactive` (MLX_SCALA_BIG_ROLE=interactive: the gateway an
+ * agent is waiting on) or `batch` (everything else: a benchmark, a self-play round, a trainer). A batch process does not
+ * take a big model while an interactive one was used lately (its heartbeat file, `beat()`, younger than
+ * OKAY_BIG_INTERACTIVE_SECONDS, 600); and an interactive one that finds a batch process holding the lock asks it to
+ * leave (SIGTERM, MLX_SCALA_BIG_PREEMPT=off: not) and takes the lock when it is gone — a person's request is never
+ * refused for a benchmark. Before: whoever came first kept the machine, and the gateway, unloaded after its idle
+ * minutes, came back to a benchmark's 12–27 GB and swap.
+ *
+ * ONE BIG MODEL AT A TIME on a machine: two processes with a 20 GB model each page each other (a swap of 45 of 46 GB,
  * a decode at 0.2 tok/s). A model whose weights are over `limit` takes the machine's lock before it is loaded and gives
  * it back when closed; a second one finds the lock held and is refused at once, naming who holds it
  * (MLX_SCALA_BIG_WAIT_SECONDS: wait that long instead; MLX_SCALA_BIG_LOCK=off: no lock). Within one process the lock
  * is shared (a model of the gateway and one of its own weft). The lock is a file; one whose process is gone is stale
- * and taken over (a crash leaves no lock behind). The weights' pages themselves are shared by mapping (SafeTensors) */
+ * and taken over (a crash leaves no lock behind); the same model in two processes shares it. The weights' pages themselves are shared by mapping (SafeTensors) */
 object BigModel:
   /** gigabytes: OKAY_BIG_MODEL_GB (8) */
   def limit: Long =
@@ -15,6 +23,23 @@ object BigModel:
 
   def lockFile: Path = sys.env.get("MLX_SCALA_BIG_LOCK_FILE").orElse(sys.props.get("mlx.scala.big.lock")).map(Path.of(_))
     .getOrElse(Path.of(sys.props("user.home"), ".cache", "mlx-scala", "big-model.lock"))
+
+  def interactive: Boolean =
+    sys.env.get("MLX_SCALA_BIG_ROLE").orElse(sys.props.get("mlx.scala.big.role")).contains("interactive")
+  private def role: String = if interactive then "interactive" else "batch"
+
+  /** the interactive side's heartbeat: a file touched at each request and while one generates */
+  def beatFile: Path = lockFile.resolveSibling("interactive.beat")
+  def beat(): Unit =
+    try
+      Files.createDirectories(beatFile.getParent)
+      Files.writeString(beatFile, System.currentTimeMillis().toString)
+    catch case _: Exception => ()
+  def interactiveSeconds: Long = sys.env.get("OKAY_BIG_INTERACTIVE_SECONDS").flatMap(_.toLongOption).getOrElse(600L)
+  /** seconds since an interactive process last beat, if it did */
+  def beatAge: Option[Long] =
+    try Some((System.currentTimeMillis() - Files.readString(beatFile).trim.toLong) / 1000) catch case _: Exception => None
+  private def interactiveLately: Boolean = beatAge.exists(_ < interactiveSeconds)
 
   /** a held lock: `close` gives it back (once) */
   final class Hold private[BigModel] (counts: Boolean):
@@ -36,39 +61,97 @@ object BigModel:
       val wait = sys.env.get("MLX_SCALA_BIG_WAIT_SECONDS").flatMap(_.toLongOption).getOrElse(0L)
       val until = System.nanoTime() + wait * 1_000_000_000L
       var got = tryTake(label)
+      if got.isEmpty && interactive then got = preempt(label)
       while got.isEmpty && System.nanoTime() < until do { Thread.sleep(2000); got = tryTake(label) }
       got match
         case Some(h) => h
         case None =>
+          if !interactive && interactiveLately && holder.isEmpty then
+            throw IllegalStateException(s"the interactive gateway was used ${beatAge.getOrElse(0L)} s ago: a batch job does " +
+              s"not take a big model beside it (OKAY_BIG_INTERACTIVE_SECONDS=${interactiveSeconds}; " +
+              "MLX_SCALA_BIG_WAIT_SECONDS=n waits, MLX_SCALA_BIG_LOCK=off ignores)")
           throw IllegalStateException(s"another big model is loaded on this machine (${holder.getOrElse("?")}); " +
             s"two do not fit (MLX_SCALA_BIG_WAIT_SECONDS=n waits, MLX_SCALA_BIG_LOCK=off ignores)")
 
-  /** who holds the lock: "pid label" */
+  /** an interactive process finding a BATCH process (by the lock's role word) holding the lock: it is asked to leave
+   * (SIGTERM) and the lock taken over once it is gone (up to 40 s) */
+  private def preempt(label: String): Option[Hold] =
+    val parts = lines.find(_.split(" ", 3).lift(1).contains("batch")).orElse(lines.headOption).map(_.split(" ", 3).toVector).getOrElse(Vector.empty)
+    val victim = parts.headOption.flatMap(_.toLongOption)
+    if sys.env.get("MLX_SCALA_BIG_PREEMPT").contains("off") || parts.lift(1).forall(_ != "batch") || victim.isEmpty then None
+    else
+      System.err.println(s"[Warn] BigModel: the batch process ${victim.get} (${parts.drop(2).mkString(" ")}) holds the big-model " +
+        "lock, an interactive one needs it: asked to leave (SIGTERM)")
+      try java.lang.ProcessBuilder("/bin/kill", "-TERM", victim.get.toString).start().waitFor() catch case _: Exception => ()
+      val until = System.nanoTime() + 40_000_000_000L
+      var got = tryTake(label)
+      while got.isEmpty && System.nanoTime() < until do { Thread.sleep(500); got = tryTake(label) }
+      got
+
+  /** who holds the lock: "pid role label" */
   def holder: Option[String] = try Some(Files.readString(lockFile).trim).filter(_.nonEmpty) catch case _: Exception => None
 
-  private def pid: Long = ProcessHandle.current().pid()
+  /** this process's id (no ProcessHandle on Scala Native): the parent of a shell it starts */
+  private lazy val pid: Long =
+    val p = java.lang.ProcessBuilder("/bin/sh", "-c", "echo $PPID").start()
+    val out = String(p.getInputStream.readAllBytes()).trim
+    p.waitFor()
+    out.toLongOption.getOrElse(0L)
 
   private def alive(p: Long): Boolean =
     try java.lang.ProcessBuilder("/bin/ps", "-p", p.toString).redirectErrorStream(true).start().waitFor() == 0
     catch case _: Exception => true
 
+  private def lines: Vector[String] =
+    try Files.readString(lockFile).linesIterator.map(_.trim).filter(_.nonEmpty).toVector catch case _: Exception => Vector.empty
+
+  /** a line's label: the last word group of "pid [role] label" */
+  private def labelOf(l: String): String = l.split(" ", 3).last
+
+  private def pidOf(l: String): Long = l.takeWhile(_ != ' ').toLongOption.getOrElse(0L)
+
+  /** the lock file is changed by one process at a time: a guard file made atomically (one older than 10 s is stale) */
+  private def guarded[A](f: => A): A =
+    val guard = lockFile.resolveSibling(lockFile.getFileName.toString + ".guard")
+    Files.createDirectories(guard.getParent)
+    def take(): Boolean =
+      try { Files.writeString(guard, "x", StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE); true }
+      catch case _: java.nio.file.FileAlreadyExistsException => false
+    var n = 0
+    while !take() do
+      n += 1
+      if n > 50 then { Files.deleteIfExists(guard); n = 0 }
+      Thread.sleep(200)
+    try f finally Files.deleteIfExists(guard)
+
+  /** the lock is one file, a line "pid label" for each process that holds it. A process of the SAME model (the same
+   * label: the stable and the next gateway, a gateway and its weft) takes a line beside the others — the weights are
+   * mapped files, their pages are shared, only the caches are each one's; a different model is refused */
   private def tryTake(label: String): Option[Hold] = synchronized {
     if holders > 0 then { holders += 1; Some(Hold(true)) }
+    else if !interactive && interactiveLately then None
     else
       Files.createDirectories(lockFile.getParent)
-      def create(): Boolean =
-        try { Files.writeString(lockFile, s"$pid $label\n", StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE); true }
-        catch case _: java.nio.file.FileAlreadyExistsException => false
-      val ok = create() || {
-        val gone = holder.flatMap(_.takeWhile(_ != ' ').toLongOption).forall(p => !alive(p))
-        gone && { Files.deleteIfExists(lockFile); create() }
+      guarded {
+        val live = lines.filter(l => pidOf(l) != pid && alive(pidOf(l)))
+        if live.forall(labelOf(_) == label) then
+          Files.writeString(lockFile, (live :+ s"$pid $role $label").mkString("", "\n", "\n"))
+          holders = 1
+          Some(Hold(true))
+        else
+          Files.writeString(lockFile, live.mkString("", "\n", "\n"))
+          None
       }
-      if ok then { holders = 1; Some(Hold(true)) } else None
   }
 
   private def release(): Unit = synchronized {
     holders -= 1
-    if holders <= 0 then { holders = 0; Files.deleteIfExists(lockFile) }
+    if holders <= 0 then
+      holders = 0
+      guarded {
+        val rest = lines.filter(l => pidOf(l) != pid && alive(pidOf(l)))
+        if rest.isEmpty then Files.deleteIfExists(lockFile) else Files.writeString(lockFile, rest.mkString("", "\n", "\n"))
+      }
   }
 
   private val byModel = java.util.IdentityHashMap[AnyRef, Hold]()
