@@ -616,6 +616,42 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
     val gated = astype(multiply(astype(rmsNorm(y, l.gNorm, eps), Dtype.Float32), sigmoid(astype(z, Dtype.Float32))), dt)
     l.out(reshape(gated, 1, n, valueDim))
 
+  // A BATCHED DECODE STEP of a linear layer: the projections in one pass over the B rows, the convolution and the
+  // delta rule a row at a time from its own state, then the gated norm and the output projection over the B rows
+  private def linearRows(l: Layer, x: Arr, sts: Seq[LinearState])(using Scope): Arr =
+    val b = sts.length
+    val n = 1
+    val dt = x.dtype
+    val qkv = l.qkv(x)
+    val z = reshape(l.z(x), 1, b, linearValueHeads, linearValueDim)
+    val beta = sigmoid(l.b(x))
+    val g = computeG(l.aLog, l.a(x), l.dtBias)
+    require(linearKeyDim == 128 && linearValueDim % 8 == 0, "the packed delta-rule kernel: Dk 128")
+    val stateShape = Seq(1, linearValueHeads, linearValueDim, linearKeyDim)
+    val invOne = scales(dt)._2
+    def l2(t: Arr) = multiply(t, rsqrt(add(sum(multiply(t, t), -1, keepdims = true), astype(scalar(1e-6f), t.dtype))))
+    val ys = sts.zipWithIndex.map { (st, r) =>
+      val past = if st.conv == null then zeros(Seq(1, convKernel - 1, convDim), dt) else st.conv.nn
+      val input = concatenate(Seq(past, rowOf(qkv, r)), 1)
+      val keep = contiguous(slice(input, Seq(0, n, 0), Seq(1, n + convKernel - 1, convDim)))
+      val conv = silu(conv1d(input, l.conv, groups = convDim))
+      def part(from: Int, to: Int, h: Int, d: Int) = reshape(slice(conv, Seq(0, 0, from), Seq(1, n, to)), 1, n, h, d)
+      val q = multiply(l2(part(0, keyDim, linearKeyHeads, linearKeyDim)), invOne)
+      val k = l2(part(keyDim, 2 * keyDim, linearKeyHeads, linearKeyDim))
+      val v = part(2 * keyDim, convDim, linearValueHeads, linearValueDim)
+      val state = if st.state == null then zeros(stateShape, Dtype.Float32) else st.state.nn
+      val outs = Qwen35.deltaRulePacked(Seq(q, k, v, rowOf(g, r), rowOf(beta, r), state, int(n)),
+        Seq(Seq(1, n, linearValueHeads, linearValueDim), stateShape), Seq(dt, Dtype.Float32),
+        (32, linearValueDim / 8, linearValueHeads), (32, 2, 1), Seq("InT" -> dt, "StT" -> Dtype.Float32,
+        "Dk" -> linearKeyDim, "Dv" -> linearValueDim, "Hk" -> linearKeyHeads, "Hv" -> linearValueHeads))
+      st.keep(keep, outs(1))
+      outs(0)
+    }
+    // the gated norm over the B rows at once: the same per-row normalisation (over the last axis)
+    val y = concatenate(ys, 1)
+    val gated = astype(multiply(astype(rmsNorm(y, l.gNorm, eps), Dtype.Float32), sigmoid(astype(z, Dtype.Float32))), dt)
+    l.out(reshape(gated, 1, b, valueDim))
+
   /** a head's norm (centred weight, float32 inside) */
   private def headNorm(x: Arr, w1p: Arr)(using Scope): Arr = astype(rmsNorm(astype(x, Dtype.Float32), w1p, eps), x.dtype)
 
@@ -743,6 +779,46 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
         stage("sdpa")(Mlx.attentionMasked(qs, keys, values, scale, mask))
     l.o(multiply(reshape(transpose(a, 0, 2, 1, 3), 1, n, heads * headDim), sigmoid(gate)))
 
+  // A BATCHED DECODE STEP of a full-attention layer: the projections in one pass over the B rows, then a row at a
+  // time its RoPE at its own position, its cache, its indexer's selection and its attention
+  private def attentionRows(l: Layer, x: Arr, cs: Seq[KvCache], idxs: Seq[IndexState])(using Scope): Arr =
+    val b = cs.length
+    val n = 1
+    val rawAll = reshape(l.indexQk(x), 1, b, indexerHeads + indexerKvHeads, indexerHeadDim)
+    val qgAll = reshape(l.q(x), 1, b, heads, 2 * headDim)
+    val kAll = l.k(x)
+    val vAll = l.v(x)
+    val scale = (1.0 / math.sqrt(headDim)).toFloat
+    val outs = (0 until b).map { r =>
+      val cache = cs(r)
+      val idx = idxs(r)
+      val offset = cache.offset
+      val len = offset + n
+      // the indexer's raw key of this position, kept always: a long context's blocks are made from them
+      val rawNew = reshape(slice(rowOf(rawAll, r), Seq(0, 0, indexerHeads, 0),
+        Seq(1, n, indexerHeads + indexerKvHeads, indexerHeadDim)), 1, n, indexerHeadDim)
+      val raw0 = idx.raw
+      idx.raw = (if raw0 == null then rawNew else concatenate(Seq(raw0.nn, rawNew), 1)).eval().moveTo(idx.scope)
+      if raw0 != null then idx.scope.release(raw0.nn)
+      val qg = rowOf(qgAll, r)
+      val q = slice(qg, Seq(0, 0, 0, 0), Seq(1, n, heads, headDim))
+      val gate = reshape(slice(qg, Seq(0, 0, 0, headDim), Seq(1, n, heads, 2 * headDim)), 1, n, heads * headDim)
+      val qs = rope(transpose(headNorm(q, l.qNorm), 0, 2, 1, 3), ropeDims, false, ropeTheta, 1f, offset)
+      val ks = rope(transpose(headNorm(reshape(rowOf(kAll, r), 1, n, kvHeads, headDim), l.kNorm), 0, 2, 1, 3), ropeDims,
+        false, ropeTheta, 1f, offset)
+      val vs = transpose(reshape(rowOf(vAll, r), 1, n, kvHeads, headDim), 0, 2, 1, 3)
+      val (keys, values) = cache.update(ks, vs)
+      val a =
+        if len / indexerCompress <= indexerBudget / indexerCompress then
+          Mlx.attention(qs, keys, values, scale, causal = false)
+        else
+          val at = decodePositions(l, rowOf(x, r), idx, offset)
+          val (kSel, vSel) = (take(keys, at, 2), take(values, at, 2))
+          Mlx.attention(qs, kSel, vSel, scale, causal = false)
+      multiply(reshape(transpose(a, 0, 2, 1, 3), 1, n, heads * headDim), sigmoid(gate))
+    }
+    l.o(concatenate(outs, 1))
+
   /** the streams [1, n, hc·H] of ids [1, n]: the embedding, tiled */
   def embedStreams(ids: Arr)(using Scope): Arr =
     val e = reshape(embed.rows(reshape(ids, ids.dim(1))), 1, ids.dim(1), hidden)
@@ -756,7 +832,8 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
   // A BATCHED DECODE STEP (`stepMany`): one token of each of B sequences. What a step spends its time on — the
   // hyper-connections, the streams' back-writes, the experts (one pass over the B rows' picks) — runs on the B rows
   // at once; what is a sequence's own — its PLE history, its attention's cache and indexer, its linear state — row by row
-  private def rowOf(t: Arr, r: Int)(using Scope): Arr = slice(t, Seq(0, r, 0), Seq(1, r + 1, t.dim(2)))
+  private def rowOf(t: Arr, r: Int)(using Scope): Arr =
+    slice(t, Seq.fill(t.ndim)(0).updated(1, r), t.shape.updated(0, 1).updated(1, r + 1))
 
   private def layerMany(i: Int, x0: Arr, sts: Seq[Qwen4State], toks: Array[Int])(using Scope): Arr =
     val l = blocks(i)
@@ -765,12 +842,11 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
       add(x0, concatenate((0 until b).map(r => p(rowOf(x0, r), Array(toks(r)), sts(r).ple(i))), 1))
     }
     val (mixed, gate) = l.attnHyper(x)
-    val branch = concatenate((0 until b).map { r =>
-      val m = rowOf(mixed, r)
-      sts(r).caches(i) match
-        case s: LinearState => linearAttention(l, m, s)
-        case c: KvCache => attention(l, m, c, sts(r).index(i))
-    }, 1)
+    // the layer is the same for every row: the projections run on the B rows at once, and only a sequence's own part
+    // (its RoPE at its offset, its cache, its indexer, its linear state) a row at a time
+    val branch = sts.head.caches(i) match
+      case _: LinearState => linearRows(l, mixed, sts.map(_.caches(i).asInstanceOf[LinearState]))
+      case _: KvCache => attentionRows(l, mixed, sts.map(_.caches(i).asInstanceOf[KvCache]), sts.map(_.index(i)))
     val a = back(x, branch, gate.nn)
     val (mixed2, gate2) = l.mlpHyper(a)
     back(a, moe(l, mixed2), gate2.nn)
