@@ -73,3 +73,15 @@ class BigModelSuite extends munit.FunSuite:
       finally { sys.props.remove("mlx.scala.big.role"); sleeper.destroy() }
     }
   }
+
+  test("the same model in another live process shares the lock; closing gives back only this process's line") {
+    withDir { dir =>
+      Files.writeString(BigModel.lockFile, "1 same-model\n")
+      val h = BigModel.acquire(dir, "same-model")
+      assertEquals(BigModel.lockFile.toFile.length > 0, true)
+      assertEquals(Files.readAllLines(BigModel.lockFile).size, 2)
+      h.close()
+      assertEquals(Files.readString(BigModel.lockFile).trim, "1 same-model")
+
+    }
+  }
