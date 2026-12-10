@@ -487,16 +487,10 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
         (tableFiles(s"$t.weight"), tableFiles(s"$t.scales"), tableFiles(s"$t.biases"))
       }
     private val (tg, _) = quantized(s"$p.ple_embedding.ngram_embedding.shards.0")
-    private val channels = scala.collection.mutable.HashMap.empty[java.nio.file.Path, java.nio.channels.FileChannel]
-    private def channel(f: java.nio.file.Path) = channels.synchronized(channels.getOrElseUpdate(f,
-      java.nio.channels.FileChannel.open(f, java.nio.file.StandardOpenOption.READ)))
+    /** the hot rows (dequantized), by row number: see `Rows.cacheRows` */
+    val rowCache = RowCache(Rows.cacheRows)
     private def read(t: SafeTensors.Located, row: Long, bytes: Int): java.nio.ByteBuffer =
-      val b = java.nio.ByteBuffer.allocate(bytes).order(java.nio.ByteOrder.LITTLE_ENDIAN)
-      val ch = channel(t.path)
-      var at = t.offset + row * bytes
-      while b.hasRemaining do { val r = ch.read(b, at); require(r > 0, "short read"); at += r }
-      b.flip()
-      b
+      Rows.read(t.path, t.offset + row * bytes, bytes)
 
     /** the rows [m] of the table as [m, rowWidth] bf16 — ONLY those rows read from the file (a mapped array would
      * be read whole: 100 MB a shard), 4-bit affine dequantized on the host: q · scale + bias a group of `tg` */
@@ -504,17 +498,21 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
       val out = Array.ofDim[Float](rows.length * rowWidth)
       val groups = rowWidth / tg
       for (r, j) <- rows.zipWithIndex do
-        val (wt, sc, bi) = tables((r / shardRows).toInt)
-        val local = r % shardRows
-        val words = read(wt, local, rowWidth / 8 * 4).asIntBuffer
-        val scales = read(sc, local, groups * 2).asShortBuffer
-        val biases = read(bi, local, groups * 2).asShortBuffer
-        for k <- 0 until rowWidth do
-          val q = (words.get(k / 8) >>> (4 * (k % 8))) & 0xF
-          val g = k / tg
-          val scale = java.lang.Float.intBitsToFloat(scales.get(g) << 16)
-          val bias = java.lang.Float.intBitsToFloat(biases.get(g) << 16)
-          out(j * rowWidth + k) = q * scale + bias
+        val kept = rowCache.get(r)
+        if kept != null then System.arraycopy(kept, 0, out, j * rowWidth, rowWidth)
+        else
+          val (wt, sc, bi) = tables((r / shardRows).toInt)
+          val local = r % shardRows
+          val words = read(wt, local, rowWidth / 8 * 4).asIntBuffer
+          val scales = read(sc, local, groups * 2).asShortBuffer
+          val biases = read(bi, local, groups * 2).asShortBuffer
+          for k <- 0 until rowWidth do
+            val q = (words.get(k / 8) >>> (4 * (k % 8))) & 0xF
+            val g = k / tg
+            val scale = java.lang.Float.intBitsToFloat(scales.get(g) << 16)
+            val bias = java.lang.Float.intBitsToFloat(biases.get(g) << 16)
+            out(j * rowWidth + k) = q * scale + bias
+          rowCache.put(r, java.util.Arrays.copyOfRange(out, j * rowWidth, (j + 1) * rowWidth))
       astype(floats(out, rows.length, rowWidth), Dtype.BFloat16)
 
     def apply(x: Arr, ids: Array[Int], st: PleState)(using Scope): Arr =

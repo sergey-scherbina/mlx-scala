@@ -437,6 +437,24 @@ int okm_open_fd(const char* path) {
   return fd;
 }
 int okm_close_fd(int fd) { return close(fd); }
+// a file open to read from whose pages the OS does NOT keep (F_NOCACHE): a table's random rows would else push the
+// experts' pages out of the cache under memory pressure
+int okm_open_fd_nocache(const char* path) {
+  int fd = okm_open_fd(path);
+  if (fd >= 0) fcntl(fd, F_NOCACHE, 1);
+  return fd;
+}
+// n bytes of a file at file_offset into plain memory (a caller's own buffer)
+int okm_pread(int fd, void* dst, long n, long file_offset) {
+  char* p = (char*)dst;
+  long done = 0;
+  while (done < n) {
+    ssize_t r = pread(fd, p + done, (size_t)(n - done), file_offset + done);
+    if (r <= 0) { snprintf(err, sizeof err, "pread: %s", r == 0 ? "end of file" : strerror(errno)); return -1; }
+    done += r;
+  }
+  return 0;
+}
 // n bytes of a file, at file_offset, into an array's own memory (okm_buffer's) at dst_offset: the GPU done with
 // that part of it (the caller's to know)
 int okm_read_into(int fd, void* dst, long dst_offset, long file_offset, long n) {

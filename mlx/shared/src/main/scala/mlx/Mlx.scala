@@ -253,6 +253,15 @@ object Mlx:
     if fd < 0 then throw MlxError(Okm.error()) else fd
   def closeFd(fd: Int): Unit = Okm.closeFd(fd)
 
+  /** a file open to read from whose pages the OS does not keep (F_NOCACHE): for a table's random rows (`pread`) */
+  def openFdNoCache(path: String): Int =
+    val fd = Okm.openFdNoCache(path)
+    if fd < 0 then throw MlxError(Okm.error()) else fd
+
+  /** the bytes of `dst.length` at `fileOffset` of an open file, into `dst` */
+  def pread(fd: Int, dst: Array[Byte], fileOffset: Long): Unit =
+    if Okm.pread(fd, dst, fileOffset) != 0 then throw MlxError(Okm.error())
+
   /** n bytes of a file at `fileOffset` into `dst`'s memory (a `buffer`) at `dstOffset` — the GPU done with that part */
   def readInto(fd: Int, dst: Arr, dstOffset: Long, fileOffset: Long, n: Long): Unit =
     check(Okm.readInto(fd, dst.h, dstOffset, fileOffset, n))

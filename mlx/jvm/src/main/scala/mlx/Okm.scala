@@ -116,6 +116,8 @@ private[mlx] object Okm:
   private val hOpenFd = fn("okm_open_fd", I, J)
   private val hCloseFd = fn("okm_close_fd", I, I)
   private val hReadInto = fn("okm_read_into", I, I, J, J, J, J)
+  private val hOpenFdNoCache = fn("okm_open_fd_nocache", I, J)
+  private val hPread = fn("okm_pread", I, I, J, J, J)
   private val hLoadNext = fn("okm_load_next", I, J, J, J)
   private val hLoadClose = fn("okm_load_close", null, J)
   private val hSave = fn("okm_save_safetensors", I, J, J, J, I, J, J, I)
@@ -348,6 +350,21 @@ private[mlx] object Okm:
       r
     finally arena.close()
   def closeFd(fd: Int): Int = hCloseFd.invokeExact(fd)
+  def openFdNoCache(path: String): Int =
+    val arena = Arena.ofConfined()
+    try
+      val r: Int = hOpenFdNoCache.invokeExact(arena.allocateFrom(path).address())
+      r
+    finally arena.close()
+  /** `dst.length` bytes of the file at `fileOffset` into `dst` */
+  def pread(fd: Int, dst: Array[Byte], fileOffset: Long): Int =
+    val arena = Arena.ofConfined()
+    try
+      val seg = arena.allocate(dst.length.toLong max 1L)
+      val r: Int = hPread.invokeExact(fd, seg.address(), dst.length.toLong, fileOffset)
+      if r == 0 then MemorySegment.copy(seg, ValueLayout.JAVA_BYTE, 0L, dst, 0, dst.length)
+      r
+    finally arena.close()
   def readInto(fd: Int, dst: Long, dstOffset: Long, fileOffset: Long, n: Long): Int =
     hReadInto.invokeExact(fd, dst, dstOffset, fileOffset, n)
   def loadOpen(path: String): Long =

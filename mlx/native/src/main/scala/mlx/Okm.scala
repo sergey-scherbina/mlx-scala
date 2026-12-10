@@ -96,6 +96,8 @@ private object C:
   def okm_open_fd(path: CString): CInt = extern
   def okm_close_fd(fd: CInt): CInt = extern
   def okm_read_into(fd: CInt, dst: Long, dstOffset: Long, fileOffset: Long, n: Long): CInt = extern
+  def okm_open_fd_nocache(path: CString): CInt = extern
+  def okm_pread(fd: CInt, dst: Ptr[Byte], n: Long, fileOffset: Long): CInt = extern
   def okm_map_tensor(path: CString, offset: Long, nbytes: Long, dtype: CInt, shape: Ptr[CInt], ndim: CInt,
       advise: CInt): Long = extern
   def okm_load_next(file: Long, key: Ptr[CString], value: Ptr[Long]): CInt = extern
@@ -282,6 +284,9 @@ private[mlx] object Okm:
     Zone.acquire(implicit z => C.okm_buffer(cints(shape), shape.length, dtype))
   def openFd(path: String): Int = Zone.acquire(implicit z => C.okm_open_fd(toCString(path)))
   def closeFd(fd: Int): Int = C.okm_close_fd(fd)
+  def openFdNoCache(path: String): Int = Zone.acquire(implicit z => C.okm_open_fd_nocache(toCString(path)))
+  def pread(fd: Int, dst: Array[Byte], fileOffset: Long): Int =
+    if dst.isEmpty then 0 else C.okm_pread(fd, dst.at(0), dst.length.toLong, fileOffset)
   def readInto(fd: Int, dst: Long, dstOffset: Long, fileOffset: Long, n: Long): Int =
     C.okm_read_into(fd, dst, dstOffset, fileOffset, n)
   def mapTensor(path: String, offset: Long, nbytes: Long, dtype: Int, shape: Array[Int], advise: Boolean): Long =
