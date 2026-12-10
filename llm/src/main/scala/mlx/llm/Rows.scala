@@ -13,11 +13,30 @@ object Rows:
   private def fd(p: Path): Int = fds.synchronized(fds.getOrElseUpdate(p,
     if noCache then Mlx.openFdNoCache(p.toString) else Mlx.openFd(p.toString)))
 
+  // false once the native library turns out to be an older one (no okm_pread): the plain read below from then on
+  @volatile private var native = true
+  private val channels = scala.collection.mutable.HashMap.empty[Path, java.nio.channels.FileChannel]
+
   /** `bytes` of the file at `at`, little-endian */
   def read(file: Path, at: Long, bytes: Int): ByteBuffer =
     val b = new Array[Byte](bytes)
-    Mlx.pread(fd(file), b, at)
+    if native then
+      try Mlx.pread(fd(file), b, at)
+      catch case _: (LinkageError | NoSuchElementException | IllegalArgumentException) =>   // an older libokm
+        native = false
+        plain(file, at, b)
+    else plain(file, at, b)
     ByteBuffer.wrap(b).order(ByteOrder.LITTLE_ENDIAN)
+
+  private def plain(file: Path, at: Long, into: Array[Byte]): Unit =
+    val ch = channels.synchronized(channels.getOrElseUpdate(file,
+      java.nio.channels.FileChannel.open(file, java.nio.file.StandardOpenOption.READ)))
+    val b = ByteBuffer.wrap(into)
+    var pos = at
+    while b.hasRemaining do
+      val r = ch.read(b, pos)
+      require(r > 0, "short read")
+      pos += r
 
   /** rows kept in memory (MLX_SCALA_PLE_ROWS a layer, default 8192; 0: none) — HOT ROWS: an n-gram bucket a text
    * repeats (its common words, its code's keywords) is read once, not again every token */
