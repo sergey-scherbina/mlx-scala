@@ -338,6 +338,20 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
       layer -> astype(floats(m, 1, 1, experts), Dtype.BFloat16).eval()
     }
 
+  // THE EXPERTS FAVOURED: a layer's gates multiplied by this [1, 1, experts] mask (1 + alpha resident, 1 the rest) for
+  // the PICKS only; the picks' weights stay the model's own gates
+  @volatile private var biasMask: Map[Int, Arr] = Map.empty
+  /** the experts of each layer named resident (`resident(layer)`) favoured by `alpha` (0.2: a gate 20% higher in the
+   * picks): a token goes to a resident expert when it is nearly as good, so the hot cache misses less. `alpha` 0 or no
+   * experts: off. The model's mixture weights are not changed, only which experts are asked */
+  def favour(resident: Map[Int, Array[Int]], alpha: Float): Unit =
+    given Scope = own
+    biasMask = if alpha <= 0f then Map.empty else resident.filter(_._2.nonEmpty).map { (layer, es) =>
+      val m = Array.fill(experts)(1f)
+      es.foreach(m(_) = 1f + alpha)
+      layer -> astype(floats(m, 1, 1, experts), Dtype.BFloat16).eval()
+    }
+
   /** HOT EXPERTS CHANGED IN PLACE: `slots` a layer (0: all of them, on the mapped file) — new caches made empty (filled
    * by the next steps' misses), the old closed and their buffers given back. No reload: the weights stay mapped, the
    * prefix cache and the states hold. The caller runs no step meanwhile. False: the model cannot (not mapped) */
@@ -537,7 +551,9 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
     val gates0 = softmax(matmul(x, transpose(l.router, 1, 0)), -1)
     // PRUNED experts (`prune`): their gates zero, the rest renormalised below as the picks' scores are
     val gates = pruneMask.get(l.i).fold(gates0)(m => multiply(gates0, m))
-    val inds = slice(argpartition(gates, experts - expertsPerToken, -1), Seq(0, 0, experts - expertsPerToken),
+    // FAVOURED experts (`favour`): picked from gates raised for them, weighted by the model's own
+    val pickFrom = biasMask.get(l.i).fold(gates)(m => multiply(gates, m))
+    val inds = slice(argpartition(pickFrom, experts - expertsPerToken, -1), Seq(0, 0, experts - expertsPerToken),
       Seq(1, n, experts))
     if Qwen4.routingCounts != null then
       val c = Qwen4.routingCounts.nn(math.min(l.i, layers - 1))

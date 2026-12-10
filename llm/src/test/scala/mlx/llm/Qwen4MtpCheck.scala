@@ -422,3 +422,77 @@ import okay.effects.json.Json
     Mlx.clearCache()
     println(f"   closed: active ${gb(Mlx.activeMemory)}")
   model.close()
+
+/** THE ROUTER LEANING TO WHAT IS IN MEMORY: with the hottest `slots` experts of each layer (by the counts `qwen4Prune`
+ * keeps in QWEN4_COUNTS) favoured by alpha in the picks, a HELD-OUT set judged as `qwen4Prune` does (the unpruned
+ * model's answers fed back): the share of tokens still picked, the mean log-probability, and the SHARE OF PICKS inside
+ * the resident set — what the hot cache would hit. `sbt "llmJVM/Test/runMain mlx.llm.qwen4Favour 12 100 32"` */
+@main def qwen4Favour(held: Int, tokens: Int, slots: Int): Unit =
+  import mlx.*
+  import scala.jdk.CollectionConverters.*
+  val dir = Models.snapshot("mlx-community/Qwen4-35B-A3B-oQ4e-mtp").get
+  val chat = Chat.load(dir)
+  val model = Model.load(dir, mapped = true).asInstanceOf[Qwen4]
+  val countsFile = Paths.get(sys.env.getOrElse("QWEN4_COUNTS", "/tmp/qwen4-counts.txt"))
+  require(Files.exists(countsFile), s"$countsFile: run qwen4Prune once (it counts the routing and writes it)")
+  val counts = Files.readAllLines(countsFile).asScala.toArray.map(_.split(' ').map(_.toLong))
+  val resident = counts.zipWithIndex.map((c, l) => l -> c.zipWithIndex.sortBy(-_._1).take(slots).map(_._2)).toMap
+  val home = Paths.get(sys.props("user.home"), "work", "my")
+  val roots = Seq("okay-scala", "okay-simple", "okay-store", "okay-serverless", "okay-faces", "okay-ui", "okay-guard",
+    "okay-agent", "okay-llm", "okay-mlx", "okay-cardano", "okay-facts", "symdex", "okay-datalog", "mlx-scala")
+    .map(home.resolve).filter(Files.isDirectory(_))
+  val files = roots.flatMap(r => Files.walk(r).iterator.asScala.toVector).filter(p => p.toString.endsWith(".scala") &&
+    Files.isRegularFile(p) && !p.toString.contains("/target/") && !p.toString.contains("/.") && Files.size(p) > 6000)
+    .sortBy(_.toString)
+  // the held files are those `qwen4Prune 36 <held>` judges: after its 36 training files, the same shuffle
+  val heldFiles = scala.util.Random(5).shuffle(files).drop(36).take(held)
+  def promptOf(f: java.nio.file.Path, kind: Int): Array[Int] =
+    val src = Files.readString(f).take(5500)
+    val task = if kind == 0 then "Review this Scala code and point out problems."
+      else "Rewrite this Scala code more simply, keeping behaviour."
+    chat.ask(s"$task\n\n```scala\n$src\n```", Map("enable_thinking" -> false))
+  val heldSet = heldFiles.zipWithIndex.map { (f, i) =>
+    val p = promptOf(f, i % 2)
+    val s = Session(model, p, tokens, _ => false)
+    val out = Iterator.continually(s.next()).takeWhile(_.isDefined).flatten.toArray
+    s.close()
+    (p, out)
+  }
+  println(s"held-out answers made: ${heldSet.map(_._2.length).sum} tokens; $slots resident of ${model.config.experts}")
+  val inSet = resident.map((l, es) => l -> es.toSet)
+  var hit = 0L; var all = 0L
+  def judge(label: String): Unit =
+    var agree = 0; var n = 0; var logp = 0.0
+    Qwen4.routingCounts = Array.fill(model.config.layers)(new Array[Long](model.config.experts))
+    for (p, out) <- heldSet do
+      given Scope = new Scope
+      val st = model.newState()
+      val ids = p ++ out
+      var at = 0
+      while at < p.length - 1 do
+        val m = math.min(512, p.length - 1 - at)
+        model.logits(Mlx.ints(ids.slice(at, at + m), 1, m), st).eval()
+        at += m
+      Qwen4.routingCounts.nn.foreach(java.util.Arrays.fill(_, 0L))   // the answer's picks only, not the prompt's
+      val last = ids.slice(p.length - 1, p.length - 1 + out.length)
+      val rows = model.logitsAll(Mlx.ints(last, 1, out.length), st).toFloats
+      val v = model.config.vocab
+      for j <- out.indices do
+        val row = rows.slice(j * v, (j + 1) * v)
+        if row.indexOf(row.max) == out(j) then agree += 1
+        logp += row(out(j)) - (row.max + math.log(row.map(x => math.exp(x - row.max)).sum))
+        n += 1
+      st.close()
+      // this answer's picks, split by the resident set
+      val c = Qwen4.routingCounts.nn
+      hit += c.zipWithIndex.map((a, l) =>
+        a.zipWithIndex.collect { case (k, e) if inSet(math.min(l, resident.size - 1))(e) => k }.sum).sum
+      all += c.map(_.sum).sum
+    Qwen4.routingCounts = null
+    println(f"  $label%-18s agree ${100.0 * agree / n}%.1f%%  mean log-prob ${logp / n}%.4f"
+      + f"  picks in resident ${100.0 * hit / all}%.1f%%")
+    hit = 0L; all = 0L
+  for alpha <- Seq(0f, 0.1f, 0.2f, 0.4f, 0.8f) do
+    model.favour(resident, alpha)
+    judge(f"alpha $alpha%.1f")
+  model.close()
