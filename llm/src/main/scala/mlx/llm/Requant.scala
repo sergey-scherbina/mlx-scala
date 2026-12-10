@@ -1,0 +1,70 @@
+package mlx.llm
+
+import okay.effects.json.Json
+
+import java.nio.file.{Files, Path, StandardCopyOption}
+import mlx.*
+import mlx.Mlx.*
+
+/** A QWEN4 MODEL DIRECTORY WITH SOME LAYERS' EXPERTS AT OTHER WIDTHS (the writer behind `Squeeze.allocate`): each
+ * named layer's `switch_mlp` gate, up and down read back to dense (from the width the config says), quantized again at
+ * the width asked (MLX's own quantizer, the packing every loader reads), the new width and group written in the
+ * config's `quantization` as a module override — which `Qwen4Config` and the hot cache's slot buffers already follow
+ * (a slot's size is its layer's). A shard no asked layer is in is hard-linked, not copied. The source is whatever 4-bit
+ * the model was made at, not bf16: a squeeze from it compounds the error. */
+object Requant:
+  private val projections = Vector("gate_proj", "up_proj", "down_proj")
+
+  /** `bits(layer)`: that layer's experts' new width (2, 4 or 8: the widths a uint32 holds whole; 3, 5, 6 pack otherwise) */
+  def experts(dir: Path, out: Path, bits: Map[Int, Int], groupSize: Int = 64): Unit =
+    require(bits.values.forall(b => Set(2, 4, 8)(b)), s"widths 2, 4 and 8 only: ${bits.values.toSet}")
+    Mlx.init()
+    val config = Json.fromText(Files.readString(dir.resolve("config.json")))
+    val quant = config("quantization")
+    val (gs0, bits0) = (quant("group_size").int, quant("bits").int)
+    val old: Map[String, (Int, Int)] =
+      quant.record.collect { case (k, o: Json.Obj) => k -> (o("group_size").int, o("bits").int) }.toMap
+    def module(layer: Int, proj: String) = s"${Qwen4Names.P}layers.$layer.mlp.switch_mlp.$proj"
+    Files.createDirectories(out)
+    for f <- Files.list(dir).toArray.map(_.asInstanceOf[Path]) if !f.getFileName.toString.endsWith(".safetensors") &&
+        f.getFileName.toString != "config.json" do
+      Files.copy(f, out.resolve(f.getFileName.toString), StandardCopyOption.REPLACE_EXISTING)
+    val wanted = bits.flatMap((l, b) => projections.map(p => module(l, p) -> b))
+    for shard <- SafeTensors.shards(dir) do
+      val target = out.resolve(shard.getFileName.toString)
+      Files.deleteIfExists(target)
+      val names = SafeTensors.header(shard).tensors.map(_._1)
+      if !names.exists(n => wanted.keys.exists(m => n.startsWith(m + "."))) then
+        try Files.createLink(target, shard) catch case _: Exception => Files.copy(shard, target)
+      else
+        val sc = new Scope
+        given Scope = sc
+        try
+          val tensors = Mlx.loadSafetensors(shard.toString)
+          val changed = wanted.filter((m, _) => tensors.contains(s"$m.weight")).toVector.sortBy(_._1)
+          val replaced = changed.flatMap { (m, b) =>
+            val (gs, bt) = old.getOrElse(m, (gs0, bits0))
+            val inner = new Scope
+            try
+              given Scope = inner
+              val dense = astype(dequantize(tensors(s"$m.weight"), tensors(s"$m.scales"), tensors(s"$m.biases"), gs, bt),
+                Dtype.BFloat16)
+              val (w, s, bi) = quantize(dense, groupSize, b)
+              val r = Seq(s"$m.weight" -> w, s"$m.scales" -> s, s"$m.biases" -> bi)
+              evalAll(r.map(_._2))
+              // moved out of the inner scope, which frees the rest (the dense copy)
+              r.map((n, a) => n -> a.moveTo(sc))
+            finally inner.close()
+          }
+          val keep = tensors.toSeq.filterNot((n, _) => replaced.exists(_._1 == n))
+          Mlx.saveSafetensors(target.toString, keep ++ replaced, Map("format" -> "mlx"))
+        finally sc.close()
+    // the config: the new widths as module overrides
+    val overrides = wanted.map((m, b) => m -> Json.obj("group_size" -> Json.Num(groupSize), "bits" -> Json.Num(b)))
+    val merged = Json.Obj(quant.record.filterNot((k, _) => overrides.contains(k)) ++ overrides)
+    val cfg = config.record.map {
+      case ("quantization", _) => "quantization" -> merged
+      case ("quantization_config", _) => "quantization_config" -> merged
+      case kv => kv
+    }
+    Files.writeString(out.resolve("config.json"), Json.Obj(cfg).render)
