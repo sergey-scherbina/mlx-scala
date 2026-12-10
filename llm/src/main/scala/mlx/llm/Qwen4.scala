@@ -338,6 +338,30 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
       layer -> astype(floats(m, 1, 1, experts), Dtype.BFloat16).eval()
     }
 
+  // THE EXPERTS SQUEEZED (a measurement, see `squeezeExperts`): a layer's three expert matrices requantized in memory
+  private type Experts = ((Arr, Arr, Arr, Int, Int), (Arr, Arr, Arr, Int, Int), (Arr, Arr, Arr, Int, Int))
+  @volatile private var squeezed: Map[Int, Experts] = Map.empty
+  /** the experts of `layer` read back to dense and quantized again at `bits` (the same group), for the passes that run on
+   * the mapped weights (a prompt, a teacher-forced run — NOT the hot cache's decode, which reads the files); `bits` 0
+   * gives the layer back as it was. What `qwen4Sensitivity` measures (`Squeeze`, `Requant` write the result) */
+  def squeezeExperts(layer: Int, bits: Int): Unit =
+    squeezed.get(layer).foreach { e =>
+      squeezed -= layer
+      Seq(e._1, e._2, e._3).foreach(t => Seq(t._1, t._2, t._3).foreach(own.release))
+    }
+    if bits > 0 then
+      def again(t: (Arr, Arr, Arr, Int, Int)): (Arr, Arr, Arr, Int, Int) =
+        val inner = new Scope
+        try
+          given Scope = inner
+          val dense = astype(dequantize(t._1, t._2, t._3, t._4, t._5), Dtype.BFloat16)
+          val (w, s, b) = quantize(dense, t._4, bits)
+          evalAll(Seq(w, s, b))
+          (w.moveTo(own), s.moveTo(own), b.moveTo(own), t._4, bits)
+        finally inner.close()
+      val e = blocks(layer).experts
+      squeezed = squeezed.updated(layer, (again(e._1), again(e._2), again(e._3)))
+
   // THE EXPERTS FAVOURED: a layer's gates multiplied by this [1, 1, experts] mask (1 + alpha resident, 1 the rest) for
   // the PICKS only; the picks' weights stay the model's own gates
   @volatile private var biasMask: Map[Int, Arr] = Map.empty
@@ -568,7 +592,7 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
     val s0 = takeAlong(gates, inds, -1)
     val scores = divide(s0, sum(s0, -1, keepdims = true))
     type Q = (Arr, Arr, Arr, Int, Int)
-    def glu(v: Arr, idx: Arr, sorted: Boolean, on: (Q, Q, Q) = l.experts) =
+    def glu(v: Arr, idx: Arr, sorted: Boolean, on: (Q, Q, Q) = squeezed.getOrElse(l.i, l.experts)) =
       def at(t: Q, u: Arr) = gatherQmm(u, t._1, t._2, t._3, idx, transpose = true, t._4, t._5, sorted)
       at(on._3, swiglu(at(on._1, v), at(on._2, v)))
     val xe = expandDims(expandDims(x, -2), -2)

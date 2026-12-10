@@ -15,7 +15,8 @@ import mlx.Mlx.*
 object Requant:
   private val projections = Vector("gate_proj", "up_proj", "down_proj")
 
-  /** `bits(layer)`: that layer's experts' new width (2, 4 or 8: the widths a uint32 holds whole; 3, 5, 6 pack otherwise) */
+  /** `bits(layer)`: that layer's experts' new width (2, 4 or 8: the widths a uint32 holds whole; 3, 5, 6 pack
+   * otherwise) */
   def experts(dir: Path, out: Path, bits: Map[Int, Int], groupSize: Int = 64): Unit =
     require(bits.values.forall(b => Set(2, 4, 8)(b)), s"widths 2, 4 and 8 only: ${bits.values.toSet}")
     Mlx.init()
@@ -47,7 +48,8 @@ object Requant:
             val inner = new Scope
             try
               given Scope = inner
-              val dense = astype(dequantize(tensors(s"$m.weight"), tensors(s"$m.scales"), tensors(s"$m.biases"), gs, bt),
+              val dense = astype(dequantize(tensors(s"$m.weight"), tensors(s"$m.scales"), tensors(s"$m.biases"), gs,
+                bt),
                 Dtype.BFloat16)
               val (w, s, bi) = quantize(dense, groupSize, b)
               val r = Seq(s"$m.weight" -> w, s"$m.scales" -> s, s"$m.biases" -> bi)
