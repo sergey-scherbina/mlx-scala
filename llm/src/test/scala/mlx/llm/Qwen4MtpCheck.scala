@@ -496,3 +496,65 @@ import okay.effects.json.Json
     model.favour(resident, alpha)
     judge(f"alpha $alpha%.1f")
   model.close()
+
+/** THE HOT CACHE LEANED ON, LIVE: `slots` hot experts a layer, the picks of every decode step favouring (`favourLive`)
+ * what is in a slot now. The unpruned, unleaned model's answers fed back ONE TOKEN A STEP (the path the cache serves),
+ * per alpha: the share of tokens still picked, the mean log-probability, and the cache's hit rate and tokens a second.
+ * `sbt "llmJVM/Test/runMain mlx.llm.qwen4Lean 12 100 32"` (held, tokens, slots) */
+@main def qwen4Lean(held: Int, tokens: Int, slots: Int): Unit =
+  import mlx.*
+  import scala.jdk.CollectionConverters.*
+  val dir = Models.snapshot("mlx-community/Qwen4-35B-A3B-oQ4e-mtp").get
+  val chat = Chat.load(dir)
+  val model = Model.load(dir, mapped = true).asInstanceOf[Qwen4]
+  val home = Paths.get(sys.props("user.home"), "work", "my")
+  val roots = Seq("okay-scala", "okay-simple", "okay-store", "okay-serverless", "okay-faces", "okay-ui", "okay-guard",
+    "okay-agent", "okay-llm", "okay-mlx", "okay-cardano", "okay-facts", "symdex", "okay-datalog", "mlx-scala")
+    .map(home.resolve).filter(Files.isDirectory(_))
+  val files = roots.flatMap(r => Files.walk(r).iterator.asScala.toVector).filter(p => p.toString.endsWith(".scala") &&
+    Files.isRegularFile(p) && !p.toString.contains("/target/") && !p.toString.contains("/.") && Files.size(p) > 6000)
+    .sortBy(_.toString)
+  val heldFiles = scala.util.Random(5).shuffle(files).drop(36).take(held)
+  def promptOf(f: java.nio.file.Path, kind: Int): Array[Int] =
+    val src = Files.readString(f).take(5500)
+    val task = if kind == 0 then "Review this Scala code and point out problems."
+      else "Rewrite this Scala code more simply, keeping behaviour."
+    chat.ask(s"$task\n\n```scala\n$src\n```", Map("enable_thinking" -> false))
+  val heldSet = heldFiles.zipWithIndex.map { (f, i) =>
+    val p = promptOf(f, i % 2)
+    val s = Session(model, p, tokens, _ => false)
+    val out = Iterator.continually(s.next()).takeWhile(_.isDefined).flatten.toArray
+    s.close()
+    (p, out)
+  }
+  println(s"held-out answers made: ${heldSet.map(_._2.length).sum} tokens")
+  require(model.reslot(slots), "the model cannot run on hot experts (not mapped)")
+  def judge(label: String): Unit =
+    var agree = 0; var n = 0; var logp = 0.0; var secs = 0.0
+    val (h0, m0) = model.expertHits
+    for (p, out) <- heldSet do
+      given Scope = new Scope
+      val st = model.newState()
+      var at = 0
+      while at < p.length - 1 do
+        val m = math.min(512, p.length - 1 - at)
+        model.logits(Mlx.ints(p.slice(at, at + m), 1, m), st).eval()
+        at += m
+      var prev = p.last
+      val t = System.nanoTime()
+      for j <- out.indices do
+        val row = model.logits(Mlx.ints(Array(prev), 1, 1), st).toFloats
+        if row.indexOf(row.max) == out(j) then agree += 1
+        logp += row(out(j)) - (row.max + math.log(row.map(x => math.exp(x - row.max)).sum))
+        n += 1
+        prev = out(j)
+      secs += (System.nanoTime() - t) / 1e9
+      st.close()
+    val (h1, m1) = model.expertHits
+    val (h, m) = (h1 - h0, m1 - m0)
+    println(f"  $label%-12s agree ${100.0 * agree / n}%.1f%%  mean log-prob ${logp / n}%.4f" +
+      f"  hit rate ${100.0 * h / (h + m)}%.1f%%  ${n / secs}%.1f tok/s")
+  for alpha <- Seq(0f, 0.1f, 0.2f, 0.4f, 0.8f) do
+    model.favourLive = alpha
+    judge(f"alpha $alpha%.1f")
+  model.close()

@@ -52,6 +52,9 @@ final class ExpertCache(val slots: Int, experts: Int, parts: Vector[SafeTensors.
       awaitNanos += System.nanoTime() - t
       pending = null
 
+  /** which experts are in a slot now: a snapshot, a read ahead may be filling */
+  def residentFlags: Array[Boolean] = synchronized { Array.tabulate(slotOf.length)(slotOf(_) >= 0) }
+
   /** the slots of `ids`, each there now (read in if not), none of `ids` put out for another of them */
   def slotsOf(ids: Array[Int]): Array[Int] =
     await()

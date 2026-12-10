@@ -352,6 +352,10 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
       layer -> astype(floats(m, 1, 1, experts), Dtype.BFloat16).eval()
     }
 
+  /** THE HOT CACHE LEANED ON: a decode step's picks favour (by `alpha`) the experts in a slot NOW, so a miss is less
+   * likely. 0: off. Needs the hot experts (`reslot`); a pass of several tokens has no cache and is not leaned */
+  @volatile var favourLive: Float = 0f
+
   /** HOT EXPERTS CHANGED IN PLACE: `slots` a layer (0: all of them, on the mapped file) — new caches made empty (filled
    * by the next steps' misses), the old closed and their buffers given back. No reload: the weights stay mapped, the
    * prefix cache and the states hold. The caller runs no step meanwhile. False: the model cannot (not mapped) */
@@ -551,8 +555,13 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
     val gates0 = softmax(matmul(x, transpose(l.router, 1, 0)), -1)
     // PRUNED experts (`prune`): their gates zero, the rest renormalised below as the picks' scores are
     val gates = pruneMask.get(l.i).fold(gates0)(m => multiply(gates0, m))
-    // FAVOURED experts (`favour`): picked from gates raised for them, weighted by the model's own
-    val pickFrom = biasMask.get(l.i).fold(gates)(m => multiply(gates, m))
+    // FAVOURED experts (`favour`, `favourLive`): picked from gates raised for them, weighted by the model's own
+    val hot = if n * expertsPerToken < 64 then hotExperts.get(l.hotKey).orNull else null
+    val live = if hot == null || favourLive <= 0f then None else
+      val flags = hot.residentFlags
+      Some(astype(floats(Array.tabulate(experts)(e => if flags(e) then 1f + favourLive else 1f), 1, 1, experts),
+        Dtype.BFloat16))
+    val pickFrom = biasMask.get(l.i).orElse(live).fold(gates)(m => multiply(gates, m))
     val inds = slice(argpartition(pickFrom, experts - expertsPerToken, -1), Seq(0, 0, experts - expertsPerToken),
       Seq(1, n, experts))
     if Qwen4.routingCounts != null then
@@ -564,7 +573,6 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
     def glu(v: Arr, idx: Arr, sorted: Boolean, on: (Q, Q, Q) = l.experts) =
       def at(t: Q, u: Arr) = gatherQmm(u, t._1, t._2, t._3, idx, transpose = true, t._4, t._5, sorted)
       at(on._3, swiglu(at(on._1, v), at(on._2, v)))
-    val hot = if n * expertsPerToken < 64 then hotExperts.get(l.hotKey).orNull else null
     val xe = expandDims(expandDims(x, -2), -2)
     val k = expertsPerToken
     val y =
