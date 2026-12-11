@@ -363,6 +363,12 @@ final class Qwen3 private (val config: Qwen3Config, weights: Map[String, Arr], o
     def rewind(c: Model.Checkpoint, keep: Int): Boolean =
       caches.zip(c.asInstanceOf[Qwen3.Offsets].at).foreach((cache, o) => cache.offset = o + keep)
       true
+    // a KV cache goes back to any place: the blocks past it dropped, the tail overwritten
+    override def truncate(at: Int): Boolean =
+      if caches.isEmpty || at < 0 || at > caches.head.offset then false
+      else
+        caches.foreach(_.offset = at)
+        true
   private final class Snapshot(val snaps: Vector[KvCache.Snap], owner: Scope | Null = null) extends Model.Snapshot:
     def bytes: Long = snaps.map(_.bytes).sum
     def close(): Unit = { snaps.foreach(_.close()); if owner != null then owner.nn.close() }
@@ -376,6 +382,7 @@ final class Qwen3 private (val config: Qwen3Config, weights: Map[String, Arr], o
     Snapshot(Vector.tabulate(layers)(i => blocks.getOrElse(i, KvCache.snapOf(i, tensors, meta, kvHeads, headDim))),
       owner)
   def newState(): State = State(Vector.fill(layers)(KvCache(kvHeads, headDim)))
+  override def canTruncate: Boolean = true
   def restore(snapshot: Model.Snapshot): State =
     val st = newState()
     st.caches.zip(snapshot.asInstanceOf[Snapshot].snaps).foreach((c, sn) => c.restore(sn))

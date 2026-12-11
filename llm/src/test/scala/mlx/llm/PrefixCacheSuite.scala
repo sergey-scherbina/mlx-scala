@@ -47,10 +47,11 @@ class PrefixCacheSuite extends munit.FunSuite:
       val (a, ta) = run(p1, cache)
       assertEquals(ta.cachedTokens, 0)
       assertEquals(cache.size, chat.marks(p1).size + 1) // and the answer
-      // the same prompt again: from the snapshot before its last message, the same answer
+      // the same prompt again: from the closest snapshot at or past it, cut back to its last token (the read depth),
+      // the same answer
       val (b, tb) = run(p1, cache)
       assertEquals(b, a)
-      assertEquals(tb.cachedTokens, chat.marks(p1).last)
+      assertEquals(tb.cachedTokens, p1.length - 1)
       // the next turn: the conversation so far reused up to where the last turn's question began
       val reply = chat.tokenizer.decode(a)
       val p2 = chat.prompt(turn1 ++ Seq(msg("assistant", reply), msg("user", "And of Italy?")), Nil, off)

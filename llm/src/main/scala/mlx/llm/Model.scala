@@ -34,6 +34,8 @@ trait Model:
   /** a state for the model's draft layer (multi-token prediction: the next token's next guessed), or null: it has
    * none */
   def newDraft(): Model.Draft | Null = null
+  /** whether a state can be cut back (`State.truncate`): a pure KV cache can, a recurrent state cannot */
+  def canTruncate: Boolean = false
   /** the draft layer on hidden states `h` [1, n, H] (`hiddenStates`', or its own) and the token after each [1, n]: its
    * hidden states [1, n, H] — the logits of the token after those by `head` — the draft's state moved on by n */
   def draft(h: Arr, ids: Arr, d: Model.Draft)(using Scope): Arr = sys.error("no draft layer")
@@ -63,6 +65,8 @@ object Model:
     /** back to `c` with `keep` of the tokens fed since kept: true — or false when only `c` itself can be come back
      * to (a recurrent state keeps no position but its last), the caller to feed those `keep` again */
     def rewind(c: Checkpoint, keep: Int): Boolean
+    /** cut back to `at` positions (a snapshot past the prompt reused): whether it could — a recurrent state cannot */
+    def truncate(at: Int): Boolean = false
   /** a draft layer's state: its positions so far, set back to drop the guesses past them */
   trait Draft:
     def offset: Int

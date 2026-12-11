@@ -149,9 +149,18 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
     else
       if at < 0 then
         sampling.seed.foreach(Mlx.randomSeed)
-        val reused = if cache == null then None else cache.nn.lookup(prompt)
+        val reused = if cache == null then None else cache.nn.lookup(prompt, atOrPast = model.canTruncate)
         state = reused.fold(model.newState())((_, snap) => model.restore(snap))
         at = reused.fold(0)(_._1)
+        // a snapshot at or past the prompt's end: cut back to all but its last token (the first step's)
+        if prompt.nonEmpty && at >= prompt.length then
+          if state.nn.truncate(prompt.length - 1) then at = prompt.length - 1
+          else
+            val old = state.nn
+            cache.nn.lookup(prompt) match
+              case Some((m, snap)) => state = model.restore(snap); at = m
+              case None => state = model.newState(); at = 0
+            old.close()
         cached = at
         points = (marks.filter(m => m > at && m < prompt.length) ++ checkpoints(at)).distinct.sorted
         chunksFed = 0

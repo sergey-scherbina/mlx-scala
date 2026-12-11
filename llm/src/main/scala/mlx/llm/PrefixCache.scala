@@ -22,22 +22,31 @@ final class PrefixCache(var budget: Long = 4L << 30, val store: PrefixStore | Nu
     while bytes > budget && entries.size > 1 do entries.remove(0).snapshot.close()
     before - bytes
 
-  /** the longest prefix kept that `prompt` begins with, shorter than it: its length and snapshot */
-  def lookup(prompt: Array[Int]): Option[(Int, Model.Snapshot)] =
-    val best = entries.filter(e => e.tokens.length < prompt.length && PrefixCache.startsWith(prompt, e.tokens))
-      .maxByOption(_.tokens.length)
-    val inMemory = best.fold(0)(_.tokens.length)
-    val fromDisk =
-      if store == null then None
-      else store.nn.best(prompt, inMemory).flatMap(n => store.nn.load(prompt, n)).map { (tokens, snap) =>
-        keep(tokens, snap)
-        (tokens.length, snap)
-      }
-    fromDisk.orElse(best.map { e =>
+  /** the prefix kept for `prompt`: with `atOrPast`, the smallest snapshot at or past its end whose tokens begin the
+   * same (the caller cuts it back - the read depth of `ContextLogSuite.depthFor`), else the longest shorter one. Its
+   * length and snapshot; the length may exceed the prompt's */
+  def lookup(prompt: Array[Int], atOrPast: Boolean = false): Option[(Int, Model.Snapshot)] =
+    def touch(e: Entry): (Int, Model.Snapshot) =
       entries -= e
       entries += e
       (e.tokens.length, e.snapshot)
-    })
+    val past =
+      if !atOrPast || prompt.isEmpty then None
+      else entries.filter(e => e.tokens.length >= prompt.length && PrefixCache.startsWith(e.tokens, prompt))
+        .minByOption(_.tokens.length)
+    past match
+      case Some(e) => Some(touch(e))
+      case None =>
+        val best = entries.filter(e => e.tokens.length < prompt.length && PrefixCache.startsWith(prompt, e.tokens))
+          .maxByOption(_.tokens.length)
+        val inMemory = best.fold(0)(_.tokens.length)
+        val fromDisk =
+          if store == null then None
+          else store.nn.best(prompt, inMemory).flatMap(n => store.nn.load(prompt, n)).map { (tokens, snap) =>
+            keep(tokens, snap)
+            (tokens.length, snap)
+          }
+        fromDisk.orElse(best.map(touch))
 
   /** a prefix's snapshot kept (the cache owns it now); written to the store too when `durable` — a prompt's first
    * mark (the system prompt and the tools, the same across conversations and restarts), not each turn's (a long
