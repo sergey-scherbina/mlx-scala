@@ -44,110 +44,230 @@ final class QLinear(w: Arr, scales: Arr, biases: Arr, groupSize: Int, bits: Int)
     if dense == null then
       dense = Scope(owner)(astype(dequantize(w, scales, biases, groupSize, bits), dtype).eval())
 
-/** A LAYER'S KV CACHE: keys and values of the positions so far, in buffers grown 256 positions at a time; the new
- * positions written by `slice_update`, the positions so far a view. NOT in place: MLX's SliceUpdate copies the whole
- * source into a new buffer before writing the slice (its Metal eval does `copy_gpu(in, out)`; it never donates `in`
- * even when `in.is_donatable`), so every token copies the cache, ~2 GB a row a round at 100k. Removing that needs an
- * MLX donation patch or a paged cache with its own attention kernel */
+/** A LAYER'S KV CACHE: the keys and values of the positions so far in blocks of `KvCache.block` positions, a block
+ * table naming them in order. A position is written into the tail block alone, so a write copies a block, not the
+ * whole cache; attention reads the positions so far gathered through the table, only as deep as asked. A snapshot
+ * shares the blocks (refcounted): a sealed block is immutable, the tail block copy-on-write. NOT in place: MLX's
+ * SliceUpdate copies the source into a new buffer before writing the slice (its Metal eval does `copy_gpu(in, out)`;
+ * it never donates `in` even when `in.is_donatable`), so a block's write copies that block. Removing even that needs
+ * the donation patch, or a paged attention kernel */
 final class KvCache(kvHeads: Int, headDim: Int, snapBits: Int = 0) extends Model.Draft:
-  private val own = new Scope
-  private var keys: Arr | Null = null
-  private var values: Arr | Null = null
-  private var capacity = 0
-  var offset = 0
+  private var store = new KvCache.Blocks
+  private val table = scala.collection.mutable.ArrayBuffer.empty[Int]
+  private var off = 0
+
+  def offset: Int = off
+  /** back to `at` (a checkpoint, a draft's guesses): the blocks past it dropped; a position inside a block is
+   * overwritten by the next write, and a read stops at `offset` */
+  def offset_=(at: Int): Unit =
+    if at < off then
+      val keep = (math.max(0, at) + KvCache.block - 1) / KvCache.block
+      while table.length > keep do store.release(table.remove(table.length - 1))
+    off = at
 
   def update(k: Arr, v: Arr)(using s: Scope): (Arr, Arr) =
     val n = k.dim(2)
-    if offset + n > capacity then grow(offset + n, k.dtype)
-    val end = offset + n
-    val start = Seq(0, 0, offset, 0)
-    val stop = Seq(1, kvHeads, end, headDim)
-    val (oldK, oldV) = (keys.nn, values.nn)
-    keys = sliceUpdate(oldK, k, start, stop).moveTo(own)
-    values = sliceUpdate(oldV, v, start, stop).moveTo(own)
-    own.release(oldK)
-    own.release(oldV)
-    offset = end
-    val all = Seq(1, kvHeads, end, headDim)
-    (slice(keys.nn, Seq(0, 0, 0, 0), all), slice(values.nn, Seq(0, 0, 0, 0), all))
+    write(k, v, n)
+    off += n
+    KvCache.gathered(store, table, off, kvHeads, headDim)
 
-  private def grow(need: Int, dtype: Dtype)(using s: Scope): Unit =
-    val cap = (need + 255) / 256 * 256
-    val shape = Seq(1, kvHeads, cap, headDim)
-    def bigger(old: Arr | Null): Arr =
-      val z = zeros(shape, dtype)
-      val a = if old == null then z
-        else sliceUpdate(z, slice(old.nn, Seq(0, 0, 0, 0), Seq(1, kvHeads, offset, headDim)), Seq(0, 0, 0, 0),
-          Seq(1, kvHeads, offset, headDim))
-      a.moveTo(own)
-      if old != null then own.release(old.nn)
-      a
-    keys = bigger(keys)
-    values = bigger(values)
-    capacity = cap
+  /** `n` positions of `k`/`v` [1, kvHeads, n, headDim] written at `offset`: a block at a time, the tail block
+   * copied first when a snapshot shares it */
+  private def write(k: Arr, v: Arr, n: Int)(using s: Scope): Unit =
+    var done = 0
+    while done < n do
+      val pos = off + done
+      val b = pos / KvCache.block
+      val within = pos % KvCache.block
+      if b == table.length then table += store.allocate(kvHeads, headDim, k.dtype)
+      else if store.refsOf(table(b)) > 1 then table(b) = store.copyOf(table(b))
+      val take = math.min(KvCache.block - within, n - done)
+      store.write(table(b), k, v, done, within, take)
+      done += take
 
-  /** the cache as it is: handles of its own on the same buffers (immutable: the next update copies, not this) */
+  private def releaseAll(): Unit =
+    while table.nonEmpty do store.release(table.remove(table.length - 1))
+
+  /** the cache as it is: the table's blocks kept (immutable: a later write copies the tail block, not this), or with
+   * `snapBits` > 0 a quantized copy of the positions */
   def snapshot(): KvCache.Snap =
     val sc = new Scope
-    if keys != null && snapBits > 0 && offset > 0 && headDim % KvCache.group == 0 then
+    if off == 0 then KvCache.Snap(sc, null, null, 0, kvHeads, headDim)
+    else if snapBits > 0 && headDim % KvCache.group == 0 then
       // QUANTIZED (`snapBits`): the positions held, 8 bits and a scale and a bias a group — about half the bytes, in
       // memory and on disk; the live cache stays dense
       val tmp = new Scope
       given Scope = tmp
-      def q(a: Arr): (Arr, Arr, Arr) =
-        val (w, s, b) = quantize(slice(a, Seq(0, 0, 0, 0), Seq(1, kvHeads, offset, headDim)), KvCache.group, snapBits)
-        (w.eval().moveTo(sc), s.eval().moveTo(sc), b.eval().moveTo(sc))
-      val quant = KvCache.Quant(q(keys.nn), q(values.nn), snapBits)
+      // a block at a time (a group is within a head's row, so a block's quantization is the whole's): no dense copy
+      def q(get: Int => Arr): (Arr, Arr, Arr) =
+        val parts = table.indices.map { i =>
+          val n = math.min(KvCache.block, off - i * KvCache.block)
+          val a = if n == KvCache.block then get(table(i))
+            else slice(get(table(i)), Seq(0, 0, 0, 0), Seq(1, kvHeads, n, headDim))
+          val (w, s, b) = quantize(a, KvCache.group, snapBits)
+          (w.eval().moveTo(sc), s.eval().moveTo(sc), b.eval().moveTo(sc))
+        }
+        (concatenate(parts.map(_._1), 2).eval().moveTo(sc), concatenate(parts.map(_._2), 2).eval().moveTo(sc),
+          concatenate(parts.map(_._3), 2).eval().moveTo(sc))
+      val quant = KvCache.Quant(q(store.k), q(store.v), snapBits)
       tmp.close()
-      KvCache.Snap(sc, null, null, offset, offset, kvHeads, headDim, quant)
+      KvCache.Snap(sc, null, null, off, kvHeads, headDim, quant)
     else
-      KvCache.Snap(sc, if keys == null then null else keys.nn.retain(sc), if values == null then null else
-        values.nn.retain(sc), capacity, offset, kvHeads, headDim)
-  /** the cache a snapshot was */
+      val ids = table.take((off + KvCache.block - 1) / KvCache.block).toArray
+      ids.foreach(store.retain)
+      KvCache.Snap(sc, null, null, off, kvHeads, headDim, null, store, ids)
+
+  /** the cache a snapshot was: its blocks shared (kept), or a dense/quantized copy written into blocks */
   def restore(snap: KvCache.Snap): Unit =
-    if snap.quant != null then
-      // back to dense (bf16), in a buffer with room to grow
+    releaseAll()
+    if snap.offset == 0 then off = 0
+    else if snap.quant != null then
+      // back to dense (bf16) a block at a time
       val q = snap.quant.nn
-      val cap = (snap.offset + 255) / 256 * 256
       val tmp = new Scope
       given Scope = tmp
-      def dense(p: (Arr, Arr, Arr)): Arr =
-        val d = dequantize(p._1, p._2, p._3, KvCache.group, q.bits)
-        val padded = if cap > snap.offset then concatenate(Seq(d, zeros(Seq(1, kvHeads, cap - snap.offset, headDim),
-          d.dtype)), 2) else d
-        padded.eval().moveTo(own)
-      keys = dense(q.k)
-      values = dense(q.v)
+      val dk = dequantize(q.k._1, q.k._2, q.k._3, KvCache.group, q.bits)
+      val dv = dequantize(q.v._1, q.v._2, q.v._3, KvCache.group, q.bits)
+      off = 0
+      write(dk, dv, snap.offset)
+      off = snap.offset
       tmp.close()
-      capacity = cap
-      offset = snap.offset
+    else if snap.table != null then
+      store = snap.store.nn
+      snap.table.foreach { id => table += id; store.retain(id) }
+      off = snap.offset
     else
-      keys = if snap.keys == null then null else snap.keys.nn.retain(own)
-      values = if snap.values == null then null else snap.values.nn.retain(own)
-      capacity = snap.capacity
-      offset = snap.offset
+      val tmp = new Scope
+      given Scope = tmp
+      off = 0
+      write(snap.keys.nn, snap.values.nn, snap.offset)
+      off = snap.offset
+      tmp.close()
 
-  def close(): Unit = own.close()
+  def close(): Unit = releaseAll()
+
+  /** for tests: the blocks of the table and how many holders each has */
+  private[llm] def blocks: Vector[Int] = table.toVector
+  private[llm] def refs: Vector[Int] = table.toVector.map(store.refsOf)
 
 object KvCache:
+  /** the positions a block holds: a write copies at most this many */
+  val block = 256
   /** the quantization group: values of a head's row that share a scale */
   val group = 64
   /** keys and values quantized (weights, scales, biases each) */
   final class Quant(val k: (Arr, Arr, Arr), val v: (Arr, Arr, Arr), val bits: Int)
-  /** a cache kept: its buffers (bf16), how far they hold */
+
+  /** THE BLOCKS of a cache and its snapshots: a key and a value array of `block` positions each, a reference count (a
+   * cache and any number of snapshots may share one), and the ids freed to reuse. At zero references the arrays go */
+  private[llm] final class Blocks:
+    private val scope = new Scope
+    private val ks = scala.collection.mutable.ArrayBuffer.empty[Arr | Null]
+    private val vs = scala.collection.mutable.ArrayBuffer.empty[Arr | Null]
+    private val counts = scala.collection.mutable.ArrayBuffer.empty[Int]
+    private val free = scala.collection.mutable.ArrayBuffer.empty[Int]
+
+    def k(id: Int): Arr = ks(id).nn
+    def v(id: Int): Arr = vs(id).nn
+    def refsOf(id: Int): Int = counts(id)
+
+    def allocate(kvHeads: Int, headDim: Int, dtype: Dtype): Int =
+      val shape = Seq(1, kvHeads, block, headDim)
+      val nk = zeros(shape, dtype)(using scope)
+      val nv = zeros(shape, dtype)(using scope)
+      if free.nonEmpty then
+        val id = free.remove(free.length - 1)
+        ks(id) = nk; vs(id) = nv; counts(id) = 1
+        id
+      else
+        ks += nk; vs += nv; counts += 1
+        counts.length - 1
+
+    def retain(id: Int): Unit = counts(id) += 1
+
+    def release(id: Int): Unit =
+      counts(id) -= 1
+      if counts(id) == 0 then
+        scope.release(ks(id).nn)
+        scope.release(vs(id).nn)
+        ks(id) = null
+        vs(id) = null
+        free += id
+
+    /** a private copy of a shared block (copy-on-write): the old one loses a reference, the copy has one */
+    def copyOf(id: Int): Int =
+      val tmp = new Scope
+      try
+        val shape = k(id).shape
+        val zk = zeros(shape, k(id).dtype)(using tmp)
+        val zv = zeros(shape, k(id).dtype)(using tmp)
+        val nk = sliceUpdate(zk, k(id), Seq(0, 0, 0, 0), shape)(using scope)
+        val nv = sliceUpdate(zv, v(id), Seq(0, 0, 0, 0), shape)(using scope)
+        counts(id) -= 1
+        if free.nonEmpty then
+          val nid = free.remove(free.length - 1)
+          ks(nid) = nk; vs(nid) = nv; counts(nid) = 1
+          nid
+        else
+          ks += nk; vs += nv; counts += 1
+          counts.length - 1
+      finally tmp.close()
+
+    /** `n` positions of `k`/`v` from `from` written into block `id` at `within` */
+    def write(id: Int, k: Arr, v: Arr, from: Int, within: Int, n: Int): Unit =
+      val tmp = new Scope
+      try
+        val kUp = slice(k, Seq(0, 0, from, 0), Seq(1, k.dim(1), from + n, k.dim(3)))(using tmp)
+        val vUp = slice(v, Seq(0, 0, from, 0), Seq(1, v.dim(1), from + n, v.dim(3)))(using tmp)
+        val start = Seq(0, 0, within, 0)
+        val stop = Seq(1, k.dim(1), within + n, k.dim(3))
+        val nk = sliceUpdate(ks(id).nn, kUp, start, stop)(using scope)
+        val nv = sliceUpdate(vs(id).nn, vUp, start, stop)(using scope)
+        scope.release(ks(id).nn)
+        scope.release(vs(id).nn)
+        ks(id) = nk
+        vs(id) = nv
+      finally tmp.close()
+
+  /** the positions `0..length` gathered through `table` into one array: the blocks in order, the tail cut to what is
+   * held (the depth wanted, not every block allocated) */
+  private[llm] def gathered(store: Blocks, table: scala.collection.Seq[Int], length: Int, kvHeads: Int, headDim: Int)
+      (using s: Scope): (Arr, Arr) =
+    if length == 0 then
+      (zeros(Seq(1, kvHeads, 0, headDim), Dtype.BFloat16), zeros(Seq(1, kvHeads, 0, headDim), Dtype.BFloat16))
+    else
+      val full = length / block
+      val rest = length % block
+      def parts(get: Int => Arr): Seq[Arr] =
+        val fulls = (0 until full).map(i => get(table(i)))
+        if rest == 0 then fulls
+        else fulls :+ slice(get(table(full)), Seq(0, 0, 0, 0), Seq(1, kvHeads, rest, headDim))
+      def one(ps: Seq[Arr]): Arr = if ps.length == 1 then ps.head else concatenate(ps, 2)
+      (one(parts(store.k)), one(parts(store.v)))
+
+  /** a cache kept: its blocks (shared, refcounted) or a dense/quantized copy, and how far it holds */
   final class Snap(private[llm] val scope: Scope, private[llm] val keys: Arr | Null,
-      private[llm] val values: Arr | Null, private[llm] val capacity: Int, private[llm] val offset: Int, kvHeads: Int,
-      headDim: Int, private[llm] val quant: Quant | Null = null):
+      private[llm] val values: Arr | Null, private[llm] val offset: Int, kvHeads: Int,
+      headDim: Int, private[llm] val quant: Quant | Null = null, private[llm] val store: Blocks | Null = null,
+      private[llm] val table: Array[Int] | Null = null):
+    private var closed = false
     def bytes: Long =
-      if quant == null then 2L * capacity * kvHeads * headDim * 2
+      if quant == null then 2L * offset * kvHeads * headDim * 2
       else (2L * offset * kvHeads * headDim * (quant.nn.bits / 8.0 + 4.0 / group)).toLong
-    def close(): Unit = scope.close()
+    def close(): Unit =
+      if !closed then
+        closed = true
+        if store != null && table != null then table.foreach(store.nn.release)
+        scope.close()
     /** the buffers cut to what they hold, named after layer `i` */
     def tensors(i: Int)(using Scope): Vector[(String, Arr)] =
       if quant != null then
         val q = quant.nn
         Vector(s"$i.kq" -> q.k._1, s"$i.ks" -> q.k._2, s"$i.kb" -> q.k._3,
           s"$i.vq" -> q.v._1, s"$i.vs" -> q.v._2, s"$i.vb" -> q.v._3)
+      else if store != null && table != null then
+        val (k, v) = gathered(store.nn, table.toSeq, offset, kvHeads, headDim)
+        Vector(s"$i.k" -> k, s"$i.v" -> v)
       else if keys == null then Vector.empty
       else
         val stop = Seq(1, kvHeads, offset, headDim)
@@ -155,14 +275,14 @@ object KvCache:
     def meta(i: Int): Map[String, String] = Map(s"$i.offset" -> offset.toString) ++
       (if quant == null then Map.empty else Map(s"$i.kvbits" -> quant.nn.bits.toString))
 
-  /** a snapshot of layer `i` from a file's tensors (they hold `offset` positions, and no more room) */
+  /** a snapshot of layer `i` from a file's tensors (they hold `offset` positions) */
   def snapOf(i: Int, t: Map[String, Arr], meta: Map[String, String], kvHeads: Int, headDim: Int): Snap =
     val offset = meta.get(s"$i.offset").map(_.toInt).getOrElse(0)
     meta.get(s"$i.kvbits").map(_.toInt) match
       case Some(bits) =>
         def part(c: String) = (t(s"$i.${c}q"), t(s"$i.${c}s"), t(s"$i.${c}b"))
-        Snap(new Scope, null, null, offset, offset, kvHeads, headDim, Quant(part("k"), part("v"), bits))
-      case None => Snap(new Scope, t.get(s"$i.k").orNull, t.get(s"$i.v").orNull, offset, offset, kvHeads, headDim)
+        Snap(new Scope, null, null, offset, kvHeads, headDim, Quant(part("k"), part("v"), bits))
+      case None => Snap(new Scope, t.get(s"$i.k").orNull, t.get(s"$i.v").orNull, offset, kvHeads, headDim)
 
 /** QWEN3: a decoder of `layers` blocks — attention with GQA and q/k RMS norms, RoPE; a SwiGLU MLP — over quantized
  * weights; the embedding is the output layer too (tied) */
