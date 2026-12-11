@@ -10,11 +10,30 @@ class ContextLogSuite extends munit.FunSuite:
   private final case class Snapshot(id: Long, parent: Option[Long], text: Vector[Int], blocks: Vector[String],
       summary: Option[String])
 
+  /** an entry of the text log beside the KV: what the retrieval index is built from at write time */
+  private final case class Entry(snapshot: Long, role: String, text: String, entities: Set[String], files: Set[String])
+
   private final class Store:
     val blocks = scala.collection.mutable.LinkedHashMap.empty[String, Vector[Int]]
     val snapshots = scala.collection.mutable.LinkedHashMap.empty[Long, Snapshot]
+    val entries = scala.collection.mutable.ArrayBuffer.empty[Entry]
     var current: Option[Long] = None
     private var nextId = 0L
+
+    /** a text entry kept with its snapshot: the index is written as it is saved, not rebuilt later */
+    def note(sid: Long, role: String, text: String, entities: Set[String] = Set.empty, files: Set[String] = Set.empty): Unit =
+      entries += Entry(sid, role, text, entities, files)
+
+    /** the entries a question is likely covered by, best first: a shared word scores 1, a shared entity or file 2
+     * (a name found again is worth more than a common word), newer entries first on a tie */
+    def find(query: String, n: Int = 3): Vector[Entry] =
+      val terms = query.toLowerCase.split("[^a-z0-9_.]+").filter(_.length > 2).toSet
+      def score(e: Entry): Int =
+        val words = e.text.toLowerCase.split("[^a-z0-9_.]+").toSet
+        val names = (e.entities ++ e.files).flatMap(_.toLowerCase.split("[^a-z0-9_.]+")).toSet
+        terms.count(words.contains) + 2 * terms.count(names.contains)
+      entries.zipWithIndex.filter((e, _) => score(e) > 0)
+        .sortBy((e, i) => (-score(e), -i)).take(n).map((e, _) => e).toVector
 
     /** a block written: the same positions are the same block, whichever snapshot writes them */
     private def seal(data: Vector[Int]): String =
@@ -97,3 +116,19 @@ class ContextLogSuite extends munit.FunSuite:
     assert(dead.nonEmpty && dead.subsetOf(before))
     // the blocks left are exactly the ones the latest snapshot references
     assertEquals(st.blocks.keySet.toSet, st.snapshots(s).blocks.toSet)
+
+  test("the index: a name found again outweighs a shared word, and the newer entry wins a tie"):
+    val st = Store()
+    val a = st.append(Vector(1))
+    st.note(a, "user", "A simply supported beam of 3 m carries 1000 N at mid-span; the deflection in mm?",
+      entities = Set("beam"), files = Set("src/Beam.scala"))
+    val b = st.append(Vector(2))
+    st.note(b, "assistant", "The current from the source is 18 mA through the resistors.", entities = Set("resistors"))
+    val c = st.append(Vector(3))
+    st.note(c, "user", "What is the probability of a dominant phenotype in the genetics cross?")
+    assertEquals(st.find("the deflection of the beam").head.snapshot, a)
+    assertEquals(st.find("resistors current").head.snapshot, b)
+    assertEquals(st.find("what does Beam.scala do").head.snapshot, a)
+    // a word both share: the newer one first
+    assertEquals(st.find("the").head.snapshot, c)
+    assertEquals(st.find("zzz qqq"), Vector.empty)
