@@ -34,3 +34,29 @@ class DepthForSuite extends munit.FunSuite:
     assertEquals(a, b)
     cache.clear()
     model.close()
+
+  test("mlx-community/Qwen3-4B-4bit: the depth from the store after the memory is dropped"):
+    val repo = "mlx-community/Qwen3-4B-4bit"
+    val dir = Models.snapshot(repo)
+    assume(dir.isDefined, s"$repo is not in the HuggingFace cache")
+    val chat = Chat.load(dir.get)
+    val model = Model.load(dir.get, mapped = true)
+    val prompt = chat.prompt(Seq(msg("system", "You are a terse assistant. " * 300),
+      msg("user", "What is the capital of France?")), Nil, Map("enable_thinking" -> false))
+    val root = java.nio.file.Files.createTempDirectory("depth-store")
+    val cache = PrefixCache(store = PrefixStore.forModel(root, dir.get, model))
+    def run(p: Array[Int], c: PrefixCache): (Vector[Int], Timing) =
+      val s = Session(model, p, 4, chat.stops, c, chat.marks(p))
+      val out = Iterator.continually(s.next()).takeWhile(_.isDefined).flatten.toVector
+      val t = s.timing
+      s.close()
+      (out, t)
+    run(prompt, cache)
+    cache.persist()
+    cache.clear()   // the memory gone, the store keeps the snapshots
+    val short = prompt.take(prompt.length - 100)
+    val (a, ta) = run(short, cache)
+    assertEquals(ta.cachedTokens, short.length - 1)
+    val (b, _) = run(short, PrefixCache())
+    assertEquals(a, b)
+    model.close()

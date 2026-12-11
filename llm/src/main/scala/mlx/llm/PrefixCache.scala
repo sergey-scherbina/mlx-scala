@@ -37,16 +37,25 @@ final class PrefixCache(var budget: Long = 4L << 30, val store: PrefixStore | Nu
     past match
       case Some(e) => Some(touch(e))
       case None =>
-        val best = entries.filter(e => e.tokens.length < prompt.length && PrefixCache.startsWith(prompt, e.tokens))
-          .maxByOption(_.tokens.length)
-        val inMemory = best.fold(0)(_.tokens.length)
-        val fromDisk =
-          if store == null then None
-          else store.nn.best(prompt, inMemory).flatMap(n => store.nn.load(prompt, n)).map { (tokens, snap) =>
-            keep(tokens, snap)
-            (tokens.length, snap)
-          }
-        fromDisk.orElse(best.map(touch))
+        val fromDiskPast =
+          if !atOrPast || prompt.isEmpty || store == null then None
+          else store.nn.bestAtOrPast(prompt)
+            .flatMap(n => store.nn.load(prompt, n, atOrPast = true)).map { (tokens, snap) =>
+              keep(tokens, snap)
+              (tokens.length, snap)
+            }
+        fromDiskPast.orElse {
+          val best = entries.filter(e => e.tokens.length < prompt.length && PrefixCache.startsWith(prompt, e.tokens))
+            .maxByOption(_.tokens.length)
+          val inMemory = best.fold(0)(_.tokens.length)
+          val fromDisk =
+            if store == null then None
+            else store.nn.best(prompt, inMemory).flatMap(n => store.nn.load(prompt, n)).map { (tokens, snap) =>
+              keep(tokens, snap)
+              (tokens.length, snap)
+            }
+          fromDisk.orElse(best.map(touch))
+        }
 
   /** a prefix's snapshot kept (the cache owns it now); written to the store too when `durable` — a prompt's first
    * mark (the system prompt and the tools, the same across conversations and restarts), not each turn's (a long

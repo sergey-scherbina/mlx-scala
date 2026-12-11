@@ -58,9 +58,17 @@ final class PrefixStore(val dir: Path, model: Model, val budget: Long = 4L << 30
     index.iterator.filter(e => e.tokens.length > longerThan && e.tokens.length < prompt.length &&
       PrefixCache.startsWith(prompt, e.tokens)).map(_.tokens.length).maxOption
 
-  /** the snapshot of that prefix, loaded */
-  def load(prompt: Array[Int], length: Int): Option[(Array[Int], Model.Snapshot)] =
-    index.find(e => e.tokens.length == length && PrefixCache.startsWith(prompt, e.tokens))
+  /** the smallest prefix on disk at or past `prompt`'s end whose tokens begin the same (the caller cuts it back to
+   * the prompt): the read depth `PrefixCache.lookup(atOrPast)` wants */
+  def bestAtOrPast(prompt: Array[Int]): Option[Int] =
+    index.iterator.filter(e => e.tokens.length >= prompt.length && PrefixCache.startsWith(e.tokens, prompt))
+      .map(_.tokens.length).minOption
+
+  /** the snapshot of that prefix, loaded: the one `prompt` begins with, or (`atOrPast`) the one that begins with
+   * `prompt` */
+  def load(prompt: Array[Int], length: Int, atOrPast: Boolean = false): Option[(Array[Int], Model.Snapshot)] =
+    index.find(e => e.tokens.length == length &&
+      (if atOrPast then PrefixCache.startsWith(e.tokens, prompt) else PrefixCache.startsWith(prompt, e.tokens)))
       .flatMap(e => if e.manifest then loadBlocks(e) else loadDense(e))
 
   private def remove(e: Entry): Unit =
