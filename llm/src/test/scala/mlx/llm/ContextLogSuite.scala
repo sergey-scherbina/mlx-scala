@@ -57,6 +57,16 @@ class ContextLogSuite extends munit.FunSuite:
     /** the text read back from a snapshot's blocks, in order */
     def read(sid: Long): Vector[Int] = snapshots(sid).blocks.flatMap(blocks)
 
+    /** the snapshot to open for an entry ending at position `p`: the smallest one at or past it (the least extra
+     * context), else the largest before it and how many tokens to feed again (a snapshot is a whole prefix, never a
+     * part of one) */
+    def depthFor(p: Int): (Option[Long], Int) =
+      snapshots.values.filter(_.text.length >= p).minByOption(_.text.length) match
+        case Some(s) => (Some(s.id), 0)
+        case None =>
+          val below = snapshots.values.maxByOption(_.text.length)
+          (below.map(_.id), p - below.fold(0)(_.text.length))
+
     /** the references of every block, as a scan of the tables says (a counter is an optimisation over it) */
     def refs: Map[String, Int] =
       snapshots.values.toVector.flatMap(_.blocks).groupBy(identity).map((b, xs) => b -> xs.size)
@@ -132,3 +142,12 @@ class ContextLogSuite extends munit.FunSuite:
     // a word both share: the newer one first
     assertEquals(st.find("the").head.snapshot, c)
     assertEquals(st.find("zzz qqq"), Vector.empty)
+
+  test("the read depth: the smallest snapshot past the entry, else the largest before it and the gap fed again"):
+    val st = Store()
+    val a = st.append((0 until 4).toVector)    // a prefix of 4
+    val b = st.append((4 until 12).toVector)   // a prefix of 12
+    assertEquals(st.depthFor(2), (Some(a), 0))
+    assertEquals(st.depthFor(4), (Some(a), 0))
+    assertEquals(st.depthFor(6), (Some(b), 0))
+    assertEquals(st.depthFor(13), (Some(b), 1))
