@@ -114,3 +114,26 @@ class CheckpointSuite extends munit.FunSuite:
     finally
       Session.checkpointEvery = saved
       model.close()
+
+/** two gateways may share a prefix directory: a file the other one evicted is a miss, not a crash (found 2026-12-09 as a
+ * NoSuchFileException between a lookup and its read). No model: the files are bare headers with the tokens' metadata */
+class PrefixStoreSharedSuite extends munit.FunSuite:
+  private def bare(dir: java.nio.file.Path, tokens: Array[Int]): java.nio.file.Path =
+    val header = s"""{"__metadata__":{"mlx-scala":"prefix 1","tokens":"${tokens.mkString(",")}"}}""".getBytes("UTF-8")
+    val buf = java.nio.ByteBuffer.allocate(8 + header.length).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+    buf.putLong(header.length.toLong); buf.put(header)
+    val p = dir.resolve(s"${tokens.length}.safetensors")
+    java.nio.file.Files.write(p, buf.array()); p
+
+  test("a prefix file evicted by another process is a miss, and the bytes still count") {
+    val dir = java.nio.file.Files.createTempDirectory("shared-prefixes")
+    val a = bare(dir, Array.tabulate(1100)(identity)); bare(dir, Array.tabulate(1200)(identity))
+    val store = new PrefixStore(dir, null.asInstanceOf[Model])
+    assertEquals(store.size, 2)
+    java.nio.file.Files.delete(a)   // the other gateway evicted it
+    assertEquals(store.bytes, java.nio.file.Files.size(dir.resolve("1200.safetensors")))
+    val prompt = Array.tabulate(1300)(identity)
+    assertEquals(store.best(prompt, 0), Some(1200))
+    assertEquals(store.load(prompt, 1100), None)   // gone: no exception
+    assertEquals(PrefixStore.stat(a), None)
+  }

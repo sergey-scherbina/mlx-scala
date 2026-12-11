@@ -20,7 +20,7 @@ final class PrefixStore(val dir: Path, model: Model, val budget: Long = 4L << 30
   def size: Int = index.size
 
   /** the files' bytes */
-  def bytes: Long = index.iterator.map(e => try Files.size(e.path) catch case _: java.io.IOException => 0L).sum
+  def bytes: Long = index.iterator.map(e => PrefixStore.stat(e.path).fold(0L)(_._2)).sum
 
   /** the longest prefix on disk that `prompt` begins with, shorter than it */
   def best(prompt: Array[Int], longerThan: Int): Option[Int] =
@@ -30,13 +30,16 @@ final class PrefixStore(val dir: Path, model: Model, val budget: Long = 4L << 30
   /** the snapshot of that prefix, loaded */
   def load(prompt: Array[Int], length: Int): Option[(Array[Int], Model.Snapshot)] =
     index.find(e => e.tokens.length == length && PrefixCache.startsWith(prompt, e.tokens)).flatMap { e =>
+      // MLX answers a missing file by ENDING THE PROCESS (its C++ error handler), not by an exception: look first
+      if !Files.isRegularFile(e.path) then { index -= e; None } else
       try
         val owner = new Scope
         given Scope = owner
         val tensors = Mlx.loadSafetensors(e.path.toString)
         Files.setLastModifiedTime(e.path, java.nio.file.attribute.FileTime.fromMillis(System.currentTimeMillis()))
         Some((e.tokens, model.snapshotOf(tensors, PrefixStore.metaOf(e.path), owner)))
-      catch case err: RuntimeException =>
+      // a file another process (a second gateway on the same directory) evicted between the index and now is a miss, not a crash
+      catch case err @ (_: RuntimeException | _: java.io.IOException) =>
         System.err.println(s"prefix store: ${e.path} unread ($err), dropped")
         index -= e
         Files.deleteIfExists(e.path)
@@ -54,15 +57,21 @@ final class PrefixStore(val dir: Path, model: Model, val budget: Long = 4L << 30
           snapshot.meta + ("tokens" -> tokens.mkString(",")) + ("mlx-scala" -> "prefix 1"))
         index += Entry(tokens, path)
       finally s.close()
-      // the oldest first, until the files fit the budget
-      val files = index.sortBy(e => Files.getLastModifiedTime(e.path).toMillis)
-      var total = index.iterator.map(e => Files.size(e.path)).sum
-      for e <- files if total > budget do
-        total -= Files.size(e.path)
+      // the oldest first, until the files fit the budget. A file that is gone (another process evicted it) leaves the
+      // index and counts for nothing: two gateways may share a directory
+      val stats = index.toVector.flatMap(e => PrefixStore.stat(e.path).map(e -> _)).sortBy(_._2._1)
+      index.filterInPlace(e => stats.exists(_._1 eq e))
+      var total = stats.iterator.map(_._2._2).sum
+      for (e, (_, size)) <- stats if total > budget do
+        total -= size
         Files.deleteIfExists(e.path)
         index -= e
 
 object PrefixStore:
+  /** a file's (modified time in ms, bytes), or none when it is gone */
+  def stat(p: Path): Option[(Long, Long)] =
+    try Some((Files.getLastModifiedTime(p).toMillis, Files.size(p))) catch case _: java.io.IOException => None
+
   /** a directory for a model's prefixes: under `root`, by the model's directory's name */
   def forModel(root: Path, modelDir: Path, model: Model, budget: Long = 4L << 30): PrefixStore =
     val snap = modelDir.getFileName.toString
