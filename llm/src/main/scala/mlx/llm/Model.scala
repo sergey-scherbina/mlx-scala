@@ -12,6 +12,10 @@ trait Model:
   def restore(snapshot: Model.Snapshot): Model.State
   /** a snapshot from its tensors and metadata (as `Snapshot.tensors`, `.meta` gave them: a file's), owned by `owner` */
   def snapshotOf(tensors: Map[String, Arr], meta: Map[String, String], owner: Scope): Model.Snapshot
+  /** a snapshot from KV blocks a store loaded (layer → the cache they are) and a file's other tensors and metadata,
+   * owned by `owner`: the blocks share a store's arrays. By default the file's whole tensors */
+  def snapshotOfBlocks(blocks: Map[Int, KvCache.Snap], tensors: Map[String, Arr], meta: Map[String, String],
+      owner: Scope): Model.Snapshot = snapshotOf(tensors, meta, owner)
   /** the next token's logits after `ids` [1, n], the state moved on by n */
   def logits(ids: Arr, state: Model.State)(using Scope): Arr
   /** the logits after each of `ids` [1, n]: [1, n, V], the state moved on by n — n guesses checked in one pass */
@@ -74,6 +78,9 @@ object Model:
     /** what it holds, by name — the buffers cut to what they hold — and its numbers: for a file */
     def tensors(using Scope): Vector[(String, Arr)]
     def meta: Map[String, String]
+    /** the KV the snapshot holds as blocks, by layer, for a store that keeps a block once: empty when it keeps no
+     * KV blocks (a model with other states too, a quantized cache) */
+    def kvBlocks: Vector[(Int, KvCache.Snap)] = Vector.empty
 
   private def modelType(dir: Path): Option[String] =
     val f = dir.resolve("config.json")

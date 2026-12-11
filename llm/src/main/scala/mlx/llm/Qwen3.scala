@@ -170,11 +170,26 @@ object KvCache:
     def k(id: Int): Arr = ks(id).nn
     def v(id: Int): Arr = vs(id).nn
     def refsOf(id: Int): Int = counts(id)
+    /** whether `id` still holds a block (a freed id may be reused for another) */
+    def alive(id: Int): Boolean = ks(id) != null
+    def peek(id: Int): Arr | Null = ks(id)
 
     def allocate(kvHeads: Int, headDim: Int, dtype: Dtype): Int =
       val shape = Seq(1, kvHeads, block, headDim)
       val nk = zeros(shape, dtype)(using scope)
       val nv = zeros(shape, dtype)(using scope)
+      if free.nonEmpty then
+        val id = free.remove(free.length - 1)
+        ks(id) = nk; vs(id) = nv; counts(id) = 1
+        id
+      else
+        ks += nk; vs += nv; counts += 1
+        counts.length - 1
+
+    /** a block from arrays made elsewhere (a file's): moved into this store, one reference */
+    def insert(k0: Arr, v0: Arr): Int =
+      val nk = k0.moveTo(scope)
+      val nv = v0.moveTo(scope)
       if free.nonEmpty then
         val id = free.remove(free.length - 1)
         ks(id) = nk; vs(id) = nv; counts(id) = 1
@@ -353,8 +368,13 @@ final class Qwen3 private (val config: Qwen3Config, weights: Map[String, Arr], o
     def close(): Unit = { snaps.foreach(_.close()); if owner != null then owner.nn.close() }
     def tensors(using Scope): Vector[(String, Arr)] = snaps.zipWithIndex.flatMap((sn, i) => sn.tensors(i))
     def meta: Map[String, String] = snaps.zipWithIndex.flatMap((sn, i) => sn.meta(i)).toMap
+    override def kvBlocks: Vector[(Int, KvCache.Snap)] = snaps.zipWithIndex.map((sn, i) => i -> sn)
   def snapshotOf(tensors: Map[String, Arr], meta: Map[String, String], owner: Scope): Model.Snapshot =
     Snapshot(Vector.tabulate(layers)(i => KvCache.snapOf(i, tensors, meta, kvHeads, headDim)), owner)
+  override def snapshotOfBlocks(blocks: Map[Int, KvCache.Snap], tensors: Map[String, Arr], meta: Map[String, String],
+      owner: Scope): Model.Snapshot =
+    Snapshot(Vector.tabulate(layers)(i => blocks.getOrElse(i, KvCache.snapOf(i, tensors, meta, kvHeads, headDim))),
+      owner)
   def newState(): State = State(Vector.fill(layers)(KvCache(kvHeads, headDim)))
   def restore(snapshot: Model.Snapshot): State =
     val st = newState()
