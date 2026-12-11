@@ -73,10 +73,27 @@ class ContextLogSuite extends munit.FunSuite:
 
     /** the blocks no snapshot references go */
     def gc(): Vector[String] =
-      val used = snapshots.values.toVector.flatMap(_.blocks).toSet
+      val used = snapshots.values.toVector.flatMap(_.blocks).toSet ++ pinned.toVector.flatMap(s => snapshots.get(s).toVector.flatMap(_.blocks))
       val dead = blocks.keys.filterNot(used).toVector
       dead.foreach(id => { blocks.remove(id); () })
       dead
+
+    /** the snapshots a reader holds: eviction leaves them */
+    val pinned = scala.collection.mutable.Set.empty[Long]
+    /** swept blocks waiting out the grace period (a reader may have opened one just before pinning) */
+    var grace = Vector.empty[String]
+
+    /** the `keep` newest unpinned snapshots stay, the rest are retired; the blocks they alone held are swept into
+     * grace. The swept ids */
+    def evict(keep: Int): Vector[String] =
+      snapshots.values.toVector.sortBy(-_.id).filterNot(s => pinned(s.id)).drop(keep)
+        .foreach(s => snapshots.remove(s.id))
+      val dead = gc()
+      grace ++= dead
+      dead
+
+    /** the grace period over: the swept blocks go for good (the files deleted) */
+    def flushGrace(): Vector[String] = { val g = grace; grace = Vector.empty; g }
 
     /** a compaction: the summary is the whole text now, the snapshots before it retired (their blocks go at gc) */
     def compact(summary: Vector[Int]): Long =
@@ -151,3 +168,18 @@ class ContextLogSuite extends munit.FunSuite:
     assertEquals(st.depthFor(4), (Some(a), 0))
     assertEquals(st.depthFor(6), (Some(b), 0))
     assertEquals(st.depthFor(13), (Some(b), 1))
+
+  test("eviction: a pinned snapshot holds its blocks, and the rest go once it lets go"):
+    val st = Store()
+    st.append((0 until 4).toVector)
+    val b = st.append((4 until 8).toVector)
+    st.pinned += b
+    st.evict(0)   // every unpinned snapshot retired; b's blocks are the shared prefix's too
+    assertEquals(st.snapshots.keySet.toSet, Set(b))
+    assertEquals(st.blocks.keySet.toSet, st.snapshots(b).blocks.toSet)
+    st.pinned -= b
+    val dead = st.evict(0)
+    assert(dead.nonEmpty && st.blocks.isEmpty)
+    assertEquals(st.grace.toSet, dead.toSet)
+    assertEquals(st.flushGrace().toSet, dead.toSet)
+    assert(st.grace.isEmpty)
