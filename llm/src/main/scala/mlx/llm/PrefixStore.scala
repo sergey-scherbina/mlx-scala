@@ -112,12 +112,9 @@ final class PrefixStore(val dir: Path, model: Model, val budget: Long = 4L << 30
               val tensors = Mlx.loadSafetensors(file.toString)
               // a tail was written cut to its positions: a block in memory is whole (what follows is written next)
               val n = header(file).flatMap(_.get("positions")).flatMap(_.toIntOption).getOrElse(KvCache.block)
-              def whole(a: Arr): Arr =
-                if n >= KvCache.block then a
-                else concatenate(Seq(a, zeros(Seq(1, a.dim(1), KvCache.block - n, a.dim(3)), a.dtype)), 2)
               m.layers.foreach { i =>
-                val k = whole(tensors.getOrElse(s"$i.k", sys.error(s"no $i.k in block $h")))
-                val v = whole(tensors.getOrElse(s"$i.v", sys.error(s"no $i.v in block $h")))
+                val k = KvCache.padded(tensors.getOrElse(s"$i.k", sys.error(s"no $i.k in block $h")), n)
+                val v = KvCache.padded(tensors.getOrElse(s"$i.v", sys.error(s"no $i.v in block $h")), n)
                 val store = stores.getOrElseUpdate(i, new KvCache.Blocks)
                 val id = held.get((i, h)) match
                   case Some(Held(id, keys)) if store.alive(id) && (store.peek(id) eq keys) =>
@@ -149,7 +146,7 @@ final class PrefixStore(val dir: Path, model: Model, val budget: Long = 4L << 30
   /** a prefix written, unless short or there already */
   def save(tokens: Array[Int], snapshot: Model.Snapshot): Unit =
     if tokens.length >= minTokens && !index.exists(_.tokens.sameElements(tokens)) then
-      tableOf(snapshot) match
+      KvCache.tableOf(snapshot) match
         case Some((offset, groups)) => saveBlocks(tokens, offset, groups)
         case None => saveDense(tokens, snapshot)
 
@@ -164,25 +161,6 @@ final class PrefixStore(val dir: Path, model: Model, val budget: Long = 4L << 30
       index += Entry(tokens, path, false)
     finally s.close()
     trim()
-
-  /** the snapshot as one table of KV blocks, when it is all KV and its layers agree: (offset, each block's layers
-   * with the store, block and positions) */
-  private def tableOf(snapshot: Model.Snapshot): Option[(Int, Vector[Vector[(Int, KvCache.Blocks, Int, Int)]])] =
-    val kvs = snapshot.kvBlocks.sortBy(_._1)
-    val tables = kvs.map(_._2.table)
-    if kvs.isEmpty || tables.exists(_ == null) then None
-    else
-      val offsets = kvs.map(_._2.offset).distinct
-      val ts = tables.map(_.nn.toVector)
-      if offsets.length != 1 || ts.head.isEmpty || ts.exists(_.length != ts.head.length) then None
-      else
-        val offset = offsets.head
-        Some((offset, (0 until ts.head.length).toVector.map { j =>
-          kvs.indices.toVector.map { li =>
-            val (i, snap) = kvs(li)
-            (i, snap.store, ts(li)(j), math.min(KvCache.block, offset - j * KvCache.block))
-          }
-        }))
 
   /** the blocks written once each (a file already there is the same content), the manifest after them (a crash
    * between leaves blocks no manifest names: garbage, swept) */

@@ -244,6 +244,30 @@ object KvCache:
         vs(id) = nv
       finally tmp.close()
 
+  /** a block's positions as a whole block: a tail written cut is zero-padded (a block in memory is whole) */
+  private[llm] def padded(a: Arr, n: Int)(using Scope): Arr =
+    if n >= block then a
+    else concatenate(Seq(a, zeros(Seq(1, a.dim(1), block - n, a.dim(3)), a.dtype)), 2)
+
+  /** the snapshot as one table of KV blocks, when it is all KV and its layers agree: (offset, each block's layers
+   * with the store, block and positions) */
+  private[llm] def tableOf(snapshot: Model.Snapshot): Option[(Int, Vector[Vector[(Int, Blocks, Int, Int)]])] =
+    val kvs = snapshot.kvBlocks.sortBy(_._1)
+    val tables = kvs.map(_._2.table)
+    if kvs.isEmpty || tables.exists(_ == null) then None
+    else
+      val offsets = kvs.map(_._2.offset).distinct
+      val ts = tables.map(_.nn.toVector)
+      if offsets.length != 1 || ts.head.isEmpty || ts.exists(_.length != ts.head.length) then None
+      else
+        val offset = offsets.head
+        Some((offset, (0 until ts.head.length).toVector.map { j =>
+          kvs.indices.toVector.map { li =>
+            val (i, snap) = kvs(li)
+            (i, snap.store, ts(li)(j), math.min(block, offset - j * block))
+          }
+        }))
+
   /** the positions `0..length` gathered through `table` into one array: the blocks in order, the tail cut to what is
    * held (the depth wanted, not every block allocated) */
   private[llm] def gathered(store: Blocks, table: scala.collection.Seq[Int], length: Int, kvHeads: Int, headDim: Int)
