@@ -129,6 +129,31 @@ class ContextLogRealSuite extends munit.FunSuite:
     assertEquals(c.snapshots, Vector.empty)
     assertEquals(c.current, None)
 
+  test("the index: find, what is missing from the loaded window, and a fork at an old entry"):
+    given Scope = new Scope
+    val root = java.nio.file.Files.createTempDirectory("contexts-index")
+    val log = new ContextLog(root, new FakeModel)
+    val c = log.create("a")
+    val snaps = growing(Seq(300, 600, 900), 1)
+    val tokens = Array.tabulate(900)(identity)
+    log.append(c, "user", "A simply supported beam carries 1000 N; the deflection?", tokens.take(300), snaps(0))
+    log.append(c, "assistant", "The current through the resistors is 18 mA.", tokens.slice(300, 600), snaps(1))
+    log.append(c, "user", "What is the probability of a dominant phenotype?", tokens.slice(600, 900), snaps(2))
+    assertEquals(log.find(c, "deflection of the beam").head.snapshot, 1L)
+    assertEquals(log.find(c, "resistors current").head.snapshot, 2L)
+    assertEquals(log.find(c, "zzz qqq"), Vector.empty)
+    // the window holds the newest: the beam entry is missing (it scores above every loaded one)
+    assertEquals(log.missing(c, loaded = Set(3L), "deflection beam").map(_.snapshot), Some(1L))
+    // the window holds the beam entry: nothing missing
+    assertEquals(log.missing(c, loaded = Set(1L, 3L), "deflection beam"), None)
+    // a fork at an old entry: its snapshots and text up to it, the blocks shared
+    val blocks = PrefixStore.files(root.resolve("blocks")).toSet
+    val d = log.forkAt(c, "b", 1L)
+    assertEquals(d.current, Some(1L))
+    assertEquals(d.snapshots.map(_.id), Vector(1L))
+    assertEquals(d.entries.map(_.snapshot), Vector(1L))
+    assertEquals(PrefixStore.files(root.resolve("blocks")).toSet, blocks)
+
   test("a crash's leftovers: an orphan block not swept before the grace, a snapshot with a block gone not opened"):
     given Scope = new Scope
     val root = java.nio.file.Files.createTempDirectory("contexts-crash")

@@ -102,6 +102,17 @@ final class ContextLog(val dir: Path, model: Model):
     from.current.foreach(id => setCurrent(c, id))
     c
 
+  /** a fork at a snapshot, not only the latest: the ones up to it and their text entries copied, its blocks shared.
+   * Where the retrieval index says to fork from (an old entry) */
+  def forkAt(from: Context, to: String, id: Long): Context =
+    val upTo = from.snapshots.takeWhile(_.id <= id)
+    if !upTo.exists(_.id == id) then sys.error(s"no snapshot $id in ${from.id}")
+    val c = create(to)
+    upTo.foreach(s => Files.copy(snapshotPath(from, s.id), snapshotPath(c, s.id), StandardCopyOption.REPLACE_EXISTING))
+    rewriteEntries(c, from.entries.takeWhile(_.snapshot <= id))
+    setCurrent(c, id)
+    c
+
   // ---- reading: the depth policy (depthFor): the smallest snapshot at or past a position, else the largest before
   // and the gap fed again
 
@@ -142,14 +153,23 @@ final class ContextLog(val dir: Path, model: Model):
 
   /** the entries a question is likely covered by, best first: a shared word scores 1, a shared entity or file 2,
    * newer entries first on a tie */
-  def find(c: Context, query: String, n: Int = 3): Vector[Entry] =
+  def find(c: Context, query: String, n: Int = 3): Vector[Entry] = ranked(c, query).take(n).map(_._1)
+
+  /** WHAT IS MISSING from a loaded window for a question: the best scoring entry whose snapshot is not loaded, when
+   * it scores above every loaded one - its snapshot is where to fork. None when the window covers the question */
+  def missing(c: Context, loaded: Set[Long], query: String): Option[Entry] =
+    val ranked = this.ranked(c, query)
+    ranked.headOption.filter((e, s) => !loaded(e.snapshot) && ranked.forall((x, sx) => !loaded(x.snapshot) || sx < s))
+      .map(_._1)
+
+  private def ranked(c: Context, query: String): Vector[(Entry, Int)] =
     val terms = query.toLowerCase.split("[^a-z0-9_.]+").filter(_.length > 2).toSet
     def score(e: Entry): Int =
       val words = e.text.toLowerCase.split("[^a-z0-9_.]+").toSet
       val names = (e.entities ++ e.files).flatMap(_.toLowerCase.split("[^a-z0-9_.]+")).toSet
       terms.count(words.contains) + 2 * terms.count(names.contains)
-    val es = c.entries
-    es.zipWithIndex.filter((e, _) => score(e) > 0).sortBy((e, i) => (-score(e), -i)).take(n).map((e, _) => e).toVector
+    c.entries.zipWithIndex.map((e, i) => (e, score(e), i)).filter(_._2 > 0).sortBy((_, s, i) => (-s, -i))
+      .map((e, s, _) => (e, s)).toVector
 
   // ---- pinning, eviction and garbage collection
 
