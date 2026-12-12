@@ -11,6 +11,11 @@ trait Port:
   /** whole continuations to choose among, now (none: go on token by token): the generation scores each by the
    * model (the sum of its tokens' log-probabilities), takes the best, each of its tokens then told to `took` */
   def choices: Option[Seq[Array[Int]]] = None
+  /** a CHEAP yes/no for one token, when the port can tell without listing what it allows (a grammar over a 150k
+   * vocabulary: the list costs a walk of the whole vocabulary a token, the yes/no the token's own text). The generation
+   * then ranks the logits and asks it for the best few (`Generate.masked`) — the best allowed token of a greedy pick
+   * exactly, a sampled one among the best allowed. None: only `allowed` */
+  def check: Option[Int => Boolean] = None
 
 /**
  * EXACT QUOTES: between the markers `open` and `close` (token sequences), every token continues a span of `source`
