@@ -92,13 +92,47 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
   /** the logits with what the port does not allow at −∞ (as they are without a port, or when it allows any) */
   private def masked(logits: Arr)(using Scope): Arr =
     if port == null then logits
-    else port.nn.allowed match
+    else port.nn.check match
+      case Some(yes) => lazyMask(logits, yes)
+      case None => listed(logits)
+
+  private def listed(logits: Arr)(using Scope): Arr =
+    port.nn.allowed match
       case None => logits
       case Some(ok) =>
         val v = logits.dim(-1)
         val flags = new Array[Int](v)
         ok.foreach(t => if t >= 0 && t < v then flags(t) = 1)
         where(greater(ints(flags, 1, v), int(0)), logits, astype(scalar(Float.NegativeInfinity), logits.dtype))
+
+  /** the logits with only the best tokens the port says yes to left: the logits ranked on the host, the best `keepBest` that
+   * `yes` accepts found among the top 64, else 2048, else all — a grammar's yes/no is a token's own text, not a walk of the
+   * vocabulary (the full mask of a 150k vocabulary a token made ten sequences of a batch crawl: 0.4 tok/s each) */
+  private def lazyMask(logits: Arr, yes: Int => Boolean)(using Scope): Arr =
+    val v = logits.dim(-1)
+    val row = astype(reshape(logits, v), Dtype.Float32).toFloats
+    val keepBest = 40
+    def best(n: Int): Array[Int] =
+      // the n highest: one pass, a small sorted window
+      val top = new Array[Int](n); val topV = new Array[Float](n); var size = 0
+      var i = 0
+      while i < v do
+        val x = row(i)
+        if size < n || x > topV(size - 1) then
+          var j = if size < n then size else n - 1
+          while j > 0 && topV(j - 1) < x do { topV(j) = topV(j - 1); top(j) = top(j - 1); j -= 1 }
+          topV(j) = x; top(j) = i
+          if size < n then size += 1
+        i += 1
+      top.take(size)
+    def found(n: Int): Array[Int] =
+      val ok = best(math.min(n, v)).iterator.filter(yes).take(keepBest).toArray
+      if ok.nonEmpty || n >= v then ok else found(if n < 2048 then 2048 else v)
+    val ok = found(64)
+    if ok.isEmpty then throw new IllegalStateException("the port says yes to no token (a dead end of its grammar)")
+    val flags = new Array[Int](v)
+    ok.foreach(t => flags(t) = 1)
+    where(greater(ints(flags, 1, v), int(0)), logits, astype(scalar(Float.NegativeInfinity), logits.dtype))
 
   /** of whole continuations after `token` (read, not yet fed), the one the model scores best: each fed from a
    * checkpoint (`token` and it), its tokens' log-probabilities summed, the state put back */
