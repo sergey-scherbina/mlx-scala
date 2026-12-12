@@ -130,7 +130,13 @@ final class ContextLog(val dir: Path, model: Model):
       val present = s.blocks.forall(h => Files.isRegularFile(blocksDir.resolve(h + ".safetensors")))
       if !chainOk(s.parent) || s.blocks.isEmpty || !present then None
       else stateAt(c, s.id) match
-        case Some((n, h)) if n == s.offset && h == s.hash => load(s)
+        case Some((n, h)) if n == s.offset && h == s.hash =>
+          val r = load(s)
+          // used now: the LRU eviction sees it
+          if r.isDefined then
+            Files.setLastModifiedTime(snapshotPath(c, id), java.nio.file.attribute.FileTime.fromMillis(
+              System.currentTimeMillis()))
+          r
         case _ => None
     }
 
@@ -145,11 +151,66 @@ final class ContextLog(val dir: Path, model: Model):
     val es = c.entries
     es.zipWithIndex.filter((e, _) => score(e) > 0).sortBy((e, i) => (-score(e), -i)).take(n).map((e, _) => e).toVector
 
-  // ---- pinning and garbage collection
+  // ---- pinning, eviction and garbage collection
 
   /** a snapshot a reader holds: the sweep leaves its blocks, even when its file is evicted */
   def pin(c: Context, id: Long): Unit = pinned += ((c.id, id))
   def unpin(c: Context, id: Long): Unit = pinned -= ((c.id, id))
+
+  /** the store's bytes: the live blocks and the contexts' files */
+  def bytes: Long =
+    PrefixStore.files(blocksDir).iterator.map(p => PrefixStore.stat(p).fold(0L)(_._2)).sum +
+      contexts.iterator.map { cid =>
+        val c = new Context(cid)
+        (PrefixStore.files(c.dir.resolve("snapshots")) ++ Seq(c.dir.resolve("text.jsonl"),
+          c.dir.resolve("current"))).map(p => PrefixStore.stat(p).fold(0L)(_._2)).sum
+      }.sum
+
+  /** THE LRU BUDGET AND THE TTL: the least recently used snapshots dropped, the oldest first, a pinned one never,
+   * the `keep` newest unpinned kept; a survivor whose parent went becomes a root (a snapshot is a whole prefix) and
+   * `current` moves to a survivor. The blocks no table names are swept. How many were dropped */
+  def evict(budget: Long, ttlMs: Long = Long.MaxValue, keep: Int = 1): Int =
+    val now = System.currentTimeMillis()
+    val all = contexts.flatMap { cid =>
+      val c = new Context(cid)
+      c.snapshots.map(s => (c, s, PrefixStore.stat(snapshotPath(c, s.id)).fold(0L)(_._1)))
+    }
+    val unpinned = all.filterNot((c, s, _) => pinned((c.id, s.id))).sortBy(_._3)
+    val guarded = unpinned.takeRight(math.max(0, keep)).map((c, s, _) => (c.id, s.id)).toSet
+    // the blocks' bytes, freed when a dropped snapshot was the last to name them
+    val sizes = mutable.Map.empty[String, Long]
+    PrefixStore.files(blocksDir).foreach { p =>
+      sizes(p.getFileName.toString.stripSuffix(".safetensors")) = PrefixStore.stat(p).fold(0L)(_._2)
+    }
+    val named = mutable.Map.empty[String, Int]
+    all.foreach((_, s, _) => s.blocks.foreach(h => named(h) = named.getOrElse(h, 0) + 1))
+    var total = bytes
+    var dropped = 0
+    unpinned.foreach { (c, s, at) =>
+      if !guarded((c.id, s.id)) && (total > budget || now - at > ttlMs) then
+        s.blocks.foreach { h =>
+          named(h) -= 1
+          if named(h) == 0 then total -= sizes.getOrElse(h, 0L)
+        }
+        total -= PrefixStore.stat(snapshotPath(c, s.id)).fold(0L)(_._2)
+        Files.deleteIfExists(snapshotPath(c, s.id))
+        dropped += 1
+    }
+    if dropped > 0 then
+      contexts.foreach { cid =>
+        val c = new Context(cid)
+        val ss = c.snapshots
+        val ids = ss.map(_.id).toSet
+        ss.foreach(s => if s.parent.exists(p => !ids(p)) then writeSnapshot(c, s.copy(parent = None)))
+        c.current match
+          case Some(cur) if !ids(cur) =>
+            ss.lastOption match
+              case Some(s) => setCurrent(c, s.id)
+              case None => Files.deleteIfExists(c.dir.resolve("current"))
+          case _ => ()
+      }
+      gc()
+    dropped
 
   /** mark and sweep: a block no live snapshot's table names (nor a pinned one's) is moved to gc/, and a gc file past
    * the grace is deleted. (moved, deleted) */

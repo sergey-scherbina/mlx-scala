@@ -96,6 +96,39 @@ class ContextLogRealSuite extends munit.FunSuite:
     // the summary context opens
     assert(again.open(d, id).isDefined)
 
+  test("eviction: the LRU budget and the TTL drop snapshots, a pinned one stays, the chain is promoted"):
+    given Scope = new Scope
+    val root = java.nio.file.Files.createTempDirectory("contexts-evict")
+    val log = new ContextLog(root, new FakeModel)
+    val c = log.create("a")
+    val snaps = growing(Seq(300, 600, 900), 1)
+    val tokens = Array.tabulate(900)(identity)
+    var at = 0
+    snaps.zip(Seq(300, 600, 900)).foreach { (s, n) =>
+      log.append(c, "user", s"message $n", tokens.slice(at, n), s)
+      at = n
+    }
+    log.pin(c, 1L)
+    // over the budget: the oldest unpinned go, but the pinned one and the newest kept
+    assertEquals(log.evict(budget = 0, keep = 1), 1)
+    assertEquals(c.snapshots.map(_.id).toSet, Set(1L, 3L))
+    // the survivor's parent went: it is a whole prefix, so it is a root now, and it still opens
+    assertEquals(c.snapshot(3L).get.parent, None)
+    assertEquals(c.current, Some(3L))
+    assert(log.open(c, 3L).isDefined)
+    log.unpin(c, 1L)
+    assertEquals(log.evict(budget = 0, keep = 1), 1)
+    assertEquals(c.snapshots.map(_.id), Vector(3L))
+    // the blocks of the dropped snapshots are swept (the grace over, here at once); the survivor's four stay
+    log.gc(graceMs = 0)
+    assertEquals(PrefixStore.files(root.resolve("blocks")).length, 4)
+    // the TTL: a snapshot not used for long goes too, and current with it
+    java.nio.file.Files.setLastModifiedTime(
+      c.dir.resolve("snapshots").resolve("3.json"), java.nio.file.attribute.FileTime.fromMillis(0))
+    assertEquals(log.evict(budget = Long.MaxValue, ttlMs = 1, keep = 0), 1)
+    assertEquals(c.snapshots, Vector.empty)
+    assertEquals(c.current, None)
+
   test("a crash's leftovers: an orphan block not swept before the grace, a snapshot with a block gone not opened"):
     given Scope = new Scope
     val root = java.nio.file.Files.createTempDirectory("contexts-crash")
