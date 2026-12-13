@@ -15,7 +15,7 @@ class QsaSuite extends munit.FunSuite:
   private val ratio = 4
   private val topk = 128
 
-  private def one(len: Int, n: Int, seed: Long): Unit =
+  private def one(len: Int, n: Int, seed: Long, g: Int): Unit =
     given s: Scope = new Scope
     val rnd = new scala.util.Random(seed)
     def noise(shape: Int*): Arr =
@@ -38,17 +38,18 @@ class QsaSuite extends munit.FunSuite:
       for p <- 0 until ends(j) do if selected.contains(p / ratio) || p >= tail then mask(j * len + p) = 1f
     val scale = (1.0 / math.sqrt(d)).toFloat
     val ref = attentionMasked(q, k, v, scale, greater(floats(mask, 1, 1, n, len), scalar(0.5f)))
-    val out = Qsa.attention(q, k, v, ints(blocks, 1, n, topk), ints(ends, 1, n), scale, ratio)
+    val out = Qsa.attention(q, k, v, ints(blocks, 1, n, topk), ints(ends, 1, n), scale, ratio, headsPerGroup = g)
     out.eval(); ref.eval()
     val a = out.toFloats
     val b = ref.toFloats
     assertEquals(a.length, b.length)
     val maxd = a.indices.map(i => math.abs(a(i) - b(i))).max
     val maxv = b.map(math.abs).max
-    assert(maxd <= 0.02f * math.max(1f, maxv), s"len $len n $n: max difference $maxd, values up to $maxv")
+    assert(maxd <= 0.02f * math.max(1f, maxv), s"len $len n $n g $g: max difference $maxd, values up to $maxv")
     s.close()
 
   test("the kernel equals the dense masked attention over the same blocks"):
-    one(len = 4096, n = 8, seed = 7)
-    one(len = 1024, n = 16, seed = 11)
-    one(len = 2052, n = 5, seed = 13)   // a query whose end is an exact block multiple: no tail
+    for g <- Seq(1, 2, 4) do
+      one(len = 4096, n = 8, seed = 7, g)
+      one(len = 1024, n = 16, seed = 11, g)
+      one(len = 2052, n = 5, seed = 13, g)   // a query whose end is an exact block multiple: no tail

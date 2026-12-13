@@ -28,4 +28,5 @@ import mlx.Mlx.*
   val ends = ints(Array.tabulate(c)(j => n - c + j + 1), 1, c)
   val mask = floats(Array.tabulate(c * n)(i => if i % 7 == 0 && i % n <= n - c + i / n then 1f else 0f), 1, 1, c, n)
   time("masked sdpa over all keys")(attentionMasked(q, k, v, 0.0625f, greater(mask, scalar(0.5f))))
-  time("qsa kernel over the selected blocks")(Qsa.attention(q, k, v, blocks, ends, 0.0625f, 4))
+  for g <- Seq(1, 2, 4) do
+    time(s"qsa kernel, $g heads a threadgroup")(Qsa.attention(q, k, v, blocks, ends, 0.0625f, 4, headsPerGroup = g))

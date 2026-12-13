@@ -137,10 +137,12 @@ step; log findings below.
   by any /mcp request tried; okay-llm Server now prints 8 stack frames (a5d2360), the binary with it installed (…before-stack = the
   one before): read serve.log when it happens next.
 - 2026-12-14: THE SPARSE ATTENTION IS ONE METAL KERNEL (`Qsa.scala`: mlx_vlm's `qsa_kernel.py`, MIT, built with
-  mlx-scala's `Kernel`): a threadgroup is one (head, query) row, 32 simdgroups stride over the selected blocks with an
-  online softmax each, combined at the end; the incomplete block comes from `query_ends`. `Qwen4.attention` uses it
-  for a prefill past the budget (`Qwen4.qsaKernel`, ahead of the gather and the mask); selected blocks a query cannot
-  see yet are sent -1. QsaSuite: equal to the dense masked attention over the same selection (Qwen4's shape, random
-  tensors, tails, sentinels). Measured (no model, c = 512, the sdpa alone): n = 16k 53.3 -> 34.4 ms;
-  n = 40k 107.3 -> 38.4 ms - and the n x len mask it removes was the other ~40 % of the attention time. Left: the
-  per-simdgroup reduction is far from compute bound.
+  mlx-scala's `Kernel`): a threadgroup is one (head group, query) row, 32 simdgroups stride over the selected blocks
+  with an online softmax each, combined at the end; the incomplete block comes from `query_ends`. `Qwen4.attention`
+  uses it for a prefill past the budget (`Qwen4.qsaKernel`, ahead of the gather and the mask); selected blocks a query
+  cannot see yet are sent -1. QsaSuite: equal to the dense masked attention over the same selection (Qwen4's shape,
+  random tensors, tails, sentinels). The first version was bound by the K/V loads (~440 GB/s, the machine's
+  bandwidth), and 8 query heads share one KV head: G heads a threadgroup load K/V once for all of them
+  (`Qwen4.qsaHeads`, 2) and a token below the running max skips the output's rescale. Measured (no model, c = 512,
+  the sdpa alone, stable over runs): n = 40k dense 36.6 ms; Qsa G=1 26.8, G=2 14.2, G=4 19.7 (registers), G=8 does
+  not fit the threadgroup memory. And the n x len mask is gone with it (the other ~40 % of the attention time).

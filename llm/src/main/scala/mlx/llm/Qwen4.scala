@@ -212,6 +212,8 @@ object Qwen4:
   /** a prefill chunk past the indexer's budget attends in ONE fused kernel over the selected blocks (Qsa.scala), ahead
    * of the gather and the mask */
   @volatile var qsaKernel = true
+  /** query heads of one KV head a Qsa threadgroup serves: K and V once for all of them (2 is the measured best) */
+  @volatile var qsaHeads = 2
   /** queries per gathered group */
   val gatherGroup = 128
   /** the picks of each layer's experts counted over every pass (prefill and decode), `[layer][expert]` — for choosing
@@ -855,7 +857,10 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
     // a block the query cannot see yet is the sentinel -1: the kernel skips it
     val blocks = where(greater(ints(completes, 1, n, 1), best), best, int(-1))
     val ends = ints(Array.tabulate(n)(j => offset + j + 1), 1, n)
-    Qsa.attention(qs, keys, values, blocks, ends, scale, ratio)
+    // the largest group up to qsaHeads that divides both the heads and the KV head's share
+    val share = qs.dim(1) / keys.dim(1)
+    val group = (1 to math.min(Qwen4.qsaHeads, share)).filter(g => share % g == 0 && qs.dim(1) % g == 0).max
+    Qsa.attention(qs, keys, values, blocks, ends, scale, ratio, headsPerGroup = group)
 
   /** a full-attention layer on x [1, n, H]: queries with an output gate (the projection's second half), q and k normed
    * per head, partial RoPE, attention over the cache — causal while the context's complete blocks are within the
