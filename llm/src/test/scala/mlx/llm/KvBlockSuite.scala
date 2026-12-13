@@ -92,6 +92,34 @@ class KvBlockSuite extends munit.FunSuite:
     snap.close()
     b.close()
 
+  test("Qwen3-4B: a long prompt's snapshots share their sealed blocks (a write copies the tail alone)"):
+    val dir = Models.snapshot("mlx-community/Qwen3-4B-4bit")
+    assume(dir.isDefined, "mlx-community/Qwen3-4B-4bit is not in the HuggingFace cache")
+    val chat = Chat.load(dir.get)
+    val model = Model.load(dir.get, mapped = true)
+    val s = new Scope
+    given Scope = s
+    val long = (1 to 60).map(i => s"Fact $i: the number $i is ${if i % 2 == 0 then "even" else "odd"}. ").mkString
+    val prompt = chat.ask("Summarize in one sentence: " + long, Map("enable_thinking" -> false))
+    assert(prompt.length > 2 * KvCache.block, prompt.length)
+    val state = model.newState()
+    model.logits(ints(prompt, 1, prompt.length), state).eval()
+    val a = state.snapshot()
+    val more = chat.ask("And count from one to three.", Map("enable_thinking" -> false))
+    model.logits(ints(more, 1, more.length), state).eval()
+    val b = state.snapshot()
+    val (sa, sb) = (a.kvBlocks.head._2, b.kvBlocks.head._2)
+    val (ta, tb) = (sa.table.nn.toVector, sb.table.nn.toVector)
+    assertEquals(ta.length, (prompt.length + KvCache.block - 1) / KvCache.block)
+    // every sealed block of a is b's too, held by three (the cache, a, b); only a's tail was copied
+    val whole = prompt.length / KvCache.block
+    assertEquals(tb.take(whole), ta.take(whole))
+    (0 until whole).foreach(i => assertEquals(sa.store.nn.refsOf(ta(i)), 3))
+    if prompt.length % KvCache.block != 0 then
+      assertNotEquals(tb(whole), ta(whole))
+      assertEquals(sa.store.nn.refsOf(ta(whole)), 1)
+    a.close(); b.close(); state.close(); s.close(); model.close()
+
   test("Qwen3-4B: a state restored from a snapshot decodes on as the state did"):
     val dir = Models.snapshot("mlx-community/Qwen3-4B-4bit")
     assume(dir.isDefined, "mlx-community/Qwen3-4B-4bit is not in the HuggingFace cache")
