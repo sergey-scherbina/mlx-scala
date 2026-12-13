@@ -209,6 +209,9 @@ object Qwen4:
   @volatile var profile = false
   /** a prefill chunk past the indexer's budget attends over each query's own gathered keys (not a mask over all keys) */
   @volatile var gatherPrefill = true
+  /** a prefill chunk past the indexer's budget attends in ONE fused kernel over the selected blocks (Qsa.scala), ahead
+   * of the gather and the mask */
+  @volatile var qsaKernel = true
   /** queries per gathered group */
   val gatherGroup = 128
   /** the picks of each layer's experts counted over every pass (prefill and decode), `[layer][expert]` — for choosing
@@ -834,6 +837,26 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
     }
     if out.length == 1 then out.head else concatenate(out, 2)
 
+  /** the sparse attention as ONE fused kernel (Qsa.scala): the same selection as `sparseGather` (each query's topk
+    * blocks and its incomplete last block), with no gathered keys and no n x len mask */
+  private def sparseKernel(l: Layer, x: Arr, idx: IndexState, offset: Int, qs: Arr, keys: Arr, values: Arr,
+      scale: Float)(using Scope): Arr =
+    val n = x.dim(1)
+    val len = offset + n
+    val ratio = indexerCompress
+    val topk = indexerBudget / ratio
+    val complete = len / ratio
+    val scores0 = stage("idx scores")(blockScores(l, x, idx, offset))               // [1, n, B]
+    val completes = Array.tabulate(n)(j => (offset + j + 1) / ratio)
+    val visible = greater(ints(completes, 1, n, 1), ints(Array.tabulate(complete)(identity), 1, 1, complete))
+    val scores = where(visible, scores0, scalar(Float.NegativeInfinity))
+    val kth = complete - topk
+    val best = astype(slice(argpartition(scores, kth, -1), Seq(0, 0, kth), Seq(1, n, complete)), Dtype.Int32)
+    // a block the query cannot see yet is the sentinel -1: the kernel skips it
+    val blocks = where(greater(ints(completes, 1, n, 1), best), best, int(-1))
+    val ends = ints(Array.tabulate(n)(j => offset + j + 1), 1, n)
+    Qsa.attention(qs, keys, values, blocks, ends, scale, ratio)
+
   /** a full-attention layer on x [1, n, H]: queries with an output gate (the projection's second half), q and k normed
    * per head, partial RoPE, attention over the cache — causal while the context's complete blocks are within the
    * indexer's budget (2048 tokens), under the sparse selection's mask past it */
@@ -865,6 +888,8 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
         val at = stage("positions")(decodePositions(l, x, idx, offset))
         val (kSel, vSel) = stage("gather")((take(keys, at, 2), take(values, at, 2)))
         stage("sdpa")(Mlx.attention(qs, kSel, vSel, scale, causal = false))
+      else if Qwen4.qsaKernel && offset >= indexerBudget then
+        stage("qsa")(sparseKernel(l, x, idx, offset, qs, keys, values, scale))
       else if Qwen4.gatherPrefill && offset >= indexerBudget then
         stage("sparse")(sparseGather(l, x, idx, offset, qs, keys, values, scale))
       else
