@@ -33,6 +33,9 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
   if batch != null then batch.nn.join(this)
   private var state: Model.State | Null = null
   private var cached = 0
+  /** TWINS: when set (and a cache is there), the state of all but the prompt's last token is kept in the cache as
+   * soon as it is fed, so a session of the very same prompt restores it instead of feeding the prompt again */
+  @volatile var shareEnd = false
   // the tokens made that the state was fed, in order (the prompt's before them)
   private val fed = scala.collection.mutable.ArrayBuffer.empty[Int]
   private val carry = new Scope
@@ -212,6 +215,8 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
         }
         at += m
         chunksFed += 1
+        if shareEnd && cache != null && prompt.length - at == 1 && at != next then
+          cache.nn.add(prompt.take(at), state.nn.snapshot())
         if at == next && cache != null then
           val mark = marks.contains(at)
           cache.nn.add(prompt.take(at), state.nn.snapshot(), durable = marks.headOption.contains(at))
