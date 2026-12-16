@@ -102,40 +102,43 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
   private def listed(logits: Arr)(using Scope): Arr =
     port.nn.allowed match
       case None => logits
-      case Some(ok) =>
-        val v = logits.dim(-1)
-        val flags = new Array[Int](v)
-        ok.foreach(t => if t >= 0 && t < v then flags(t) = 1)
-        where(greater(ints(flags, 1, v), int(0)), logits, astype(scalar(Float.NegativeInfinity), logits.dtype))
+      case Some(ok) => keepOnly(logits, ok.filter(t => t >= 0 && t < logits.dim(-1)))
 
-  /** the logits with only the best tokens the port says yes to left: the logits ranked on the host, the best `keepBest` that
-   * `yes` accepts found among the top 64, else 2048, else all — a grammar's yes/no is a token's own text, not a walk of the
-   * vocabulary (the full mask of a 150k vocabulary a token made ten sequences of a batch crawl: 0.4 tok/s each) */
+  // the flags of a mask, one array a session (a vocabulary of ints a token was most of a grammar's garbage: Immix grew
+  // to 7 GB on grammar runs); set for the tokens kept, copied to the GPU, cleared again
+  private var flags: Array[Int] = Array.emptyIntArray
+  /** the logits with every token but `ok` at −∞ */
+  private def keepOnly(logits: Arr, ok: Array[Int])(using Scope): Arr =
+    val v = logits.dim(-1)
+    if flags.length != v then flags = new Array[Int](v)
+    ok.foreach(t => flags(t) = 1)
+    val mask = ints(flags, 1, v)
+    ok.foreach(t => flags(t) = 0)
+    where(greater(mask, int(0)), logits, astype(scalar(Float.NegativeInfinity), logits.dtype))
+
+  /** the logits with only the best tokens the port says yes to left: the best `keepBest` that `yes` accepts found among
+   * the top 64, else 2048, else 16384, else all — a grammar's yes/no is a token's own text, not a walk of the
+   * vocabulary (the full mask of a 150k vocabulary a token made ten sequences of a batch crawl: 0.4 tok/s each). The
+   * top n are picked ON THE GPU (argpartition) and only they come to the host: the whole row a token (0.6–1 MB) was
+   * garbage enough to grow Immix to 7 GB, and its host ranking O(vocabulary × n) */
   private def lazyMask(logits: Arr, yes: Int => Boolean)(using Scope): Arr =
     val v = logits.dim(-1)
-    val row = astype(reshape(logits, v), Dtype.Float32).toFloats
+    val row = astype(reshape(logits, v), Dtype.Float32)
     val keepBest = 40
     def best(n: Int): Array[Int] =
-      // the n highest: one pass, a small sorted window
-      val top = new Array[Int](n); val topV = new Array[Float](n); var size = 0
-      var i = 0
-      while i < v do
-        val x = row(i)
-        if size < n || x > topV(size - 1) then
-          var j = if size < n then size else n - 1
-          while j > 0 && topV(j - 1) < x do { topV(j) = topV(j - 1); top(j) = top(j - 1); j -= 1 }
-          topV(j) = x; top(j) = i
-          if size < n then size += 1
-        i += 1
-      top.take(size)
+      if n >= v then argsort(negative(row), 0).toInts   // all of it, best first: the rare last resort
+      else
+        val top = slice(argpartition(negative(row), n - 1, 0), Seq(0), Seq(n))
+        val ids = top.toInts
+        val vals = take(row, top, 0).toFloats
+        ids.indices.sortBy(i => -vals(i)).map(ids).toArray
     def found(n: Int): Array[Int] =
       val ok = best(math.min(n, v)).iterator.filter(yes).take(keepBest).toArray
-      if ok.nonEmpty || n >= v then ok else found(if n < 2048 then 2048 else v)
+      if ok.nonEmpty || n >= v then ok
+      else found(if n < 2048 then 2048 else if n < 16384 then 16384 else v)
     val ok = found(64)
     if ok.isEmpty then throw new IllegalStateException("the port says yes to no token (a dead end of its grammar)")
-    val flags = new Array[Int](v)
-    ok.foreach(t => flags(t) = 1)
-    where(greater(ints(flags, 1, v), int(0)), logits, astype(scalar(Float.NegativeInfinity), logits.dtype))
+    keepOnly(logits, ok)
 
   /** of whole continuations after `token` (read, not yet fed), the one the model scores best: each fed from a
    * checkpoint (`token` and it), its tokens' log-probabilities summed, the state put back */
