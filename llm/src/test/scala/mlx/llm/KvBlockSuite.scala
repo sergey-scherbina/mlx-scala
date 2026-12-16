@@ -169,3 +169,25 @@ class KvBlockSuite extends munit.FunSuite:
     assertEquals(s.stateBytes, Model.Bytes(36L * 2 * 8 * KvCache.block * 128 * 2, 0L, 0L))
     s.close()
     model.close()
+
+  test("a prefix cache counts a block its snapshots share once, and stops counting it when the last one goes"):
+    given Scope = new Scope
+    val c = KvCache(kv, hd)
+    val block = 2L * kv * KvCache.block * hd * 4 // keys and values, float32
+    def held(s: KvCache.Snap): Model.Snapshot = new Model.Snapshot:
+      def bytes: Long = s.bytes
+      def close(): Unit = s.close()
+      def tensors(using Scope): Vector[(String, Arr)] = s.tensors(0)
+      def meta: Map[String, String] = s.meta(0)
+      override def kvSnaps: Vector[KvCache.Snap] = Vector(s)
+    val cache = PrefixCache(budget = 1L << 40)
+    feed(c, 0, 2 * KvCache.block, 1)
+    cache.add(Array(1), held(c.snapshot()))
+    assertEquals(cache.bytes, 2 * block)
+    feed(c, 2 * KvCache.block, KvCache.block + 3, 2) // a turn more: two blocks shared, two new
+    cache.add(Array(1, 2), held(c.snapshot()))
+    assertEquals(cache.bytes, 4 * block)
+    cache.remove(Array(1))
+    assertEquals(cache.bytes, 4 * block)
+    cache.remove(Array(1, 2))
+    assertEquals(cache.bytes, 0L)

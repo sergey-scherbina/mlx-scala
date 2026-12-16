@@ -94,6 +94,8 @@ object Model:
     /** the KV the snapshot holds as blocks, by layer, for a store that keeps a block once: empty when it keeps no
      * KV blocks (a model with other states too, a quantized cache) */
     def kvBlocks: Vector[(Int, KvCache.Snap)] = Vector.empty
+    /** its layers' KV snapshots, whatever else it holds: their blocks counted once by a holder of several */
+    def kvSnaps: Vector[KvCache.Snap] = kvBlocks.map(_._2)
 
   private def modelType(dir: Path): Option[String] =
     val f = dir.resolve("config.json")

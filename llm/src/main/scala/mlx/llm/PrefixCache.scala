@@ -18,13 +18,28 @@ final class PrefixCache(var budget: Long = 4L << 30, val store: PrefixStore | Nu
   @volatile private var held = 0L
   def size: Int = count
   def bytes: Long = held
+  // A BLOCK HELD ONCE: a conversation's snapshots share their KV blocks (each turn's the one before and more), so a
+  // block counts the first time a snapshot holds it and stops counting when the last one goes — summed per snapshot
+  // the bytes were a multiple of what the GPU held (20 turns of an agent: ~10×)
+  private val blocks = mutable.HashMap.empty[(KvCache.Blocks, Int), Int]
+  private def shared(s: Model.Snapshot): Iterator[(KvCache.Blocks, Int, Long)] =
+    s.kvSnaps.iterator.filter(_.blockIds.nonEmpty).flatMap(k => k.blockIds.iterator.map(id => (k.store.nn, id, k.blockBytes)))
+  // what a snapshot holds that is its own: its states, its copies (a quantized or a dense KV)
+  private def own(s: Model.Snapshot): Long = s.bytes - s.kvSnaps.filter(_.blockIds.nonEmpty).map(_.bytes).sum
   private def put(e: Entry): Unit =
     entries += e
-    held += e.snapshot.bytes
+    held += own(e.snapshot) + shared(e.snapshot).map { (st, id, b) =>
+      val n = blocks.getOrElse((st, id), 0)
+      blocks((st, id)) = n + 1
+      if n == 0 then b else 0L
+    }.sum
     count = entries.size
   private def drop(i: Int): Unit =
     val e = entries.remove(i)
-    held -= e.snapshot.bytes
+    held -= own(e.snapshot) + shared(e.snapshot).map { (st, id, b) =>
+      val n = blocks((st, id))
+      if n == 1 then { blocks.remove((st, id)); b } else { blocks((st, id)) = n - 1; 0L }
+    }.sum
     count = entries.size
     e.snapshot.close()
 
@@ -104,6 +119,7 @@ final class PrefixCache(var budget: Long = 4L << 30, val store: PrefixStore | Nu
   def clear(): Unit =
     entries.foreach(_.snapshot.close())
     entries.clear()
+    blocks.clear()
     held = 0L
     count = 0
 

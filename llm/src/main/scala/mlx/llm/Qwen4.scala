@@ -180,6 +180,7 @@ object Qwen4:
       val index: Map[Int, IndexState.Snap], owner: Scope | Null = null) extends Model.Snapshot:
     val bytes: Long = snaps.map { case k: KvCache.Snap => k.bytes; case l: LinearState.Snap => l.bytes }.sum +
       ple.values.map(_.bytes).sum + index.values.map(_.bytes).sum
+    override def kvSnaps: Vector[KvCache.Snap] = snaps.collect { case k: KvCache.Snap => k }
     def close(): Unit =
       snaps.foreach { case k: KvCache.Snap => k.close(); case l: LinearState.Snap => l.close() }
       ple.values.foreach(_.close())

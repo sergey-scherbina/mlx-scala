@@ -302,6 +302,11 @@ object KvCache:
     val bytes: Long =
       if quant == null then 2L * offset * kvHeads * headDim * 2
       else (2L * offset * kvHeads * headDim * (quant.nn.bits / 8.0 + 4.0 / group)).toLong
+    /** the blocks it shares with its cache and other snapshots (none when it is a copy), and the bytes of one: a holder
+     * of several snapshots (`PrefixCache`) counts a block once */
+    private[llm] def blockIds: Array[Int] = if store != null && table != null then table.nn else Array.emptyIntArray
+    private[llm] lazy val blockBytes: Long = // read on the MLX thread, once
+      if blockIds.isEmpty then 0L else store.nn.k(blockIds(0)).nbytes + store.nn.v(blockIds(0)).nbytes
     def close(): Unit =
       if !closed then
         closed = true
