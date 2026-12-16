@@ -58,6 +58,24 @@ class PrefixCacheSuite extends munit.FunSuite:
     assert(s1.closed)
     assert(!s2.closed)
 
+  test("twins: the leader keeps the state of all but the last token; the same prompt after it feeds nothing"):
+    val dir = Models.snapshot("mlx-community/Qwen3-4B-4bit")
+    assume(dir.isDefined, "Qwen3-4B-4bit is not in the HuggingFace cache")
+    val chat = Chat.load(dir.get)
+    val model = Model.load(dir.get)
+    val cache = PrefixCache()
+    val off = Map[String, Any]("enable_thinking" -> false)
+    val prompt = chat.prompt(Seq(system, msg("user", "Name three rivers.")), Nil, off)
+    val lead = Session(model, prompt, 10, chat.stops, cache, Nil)
+    lead.shareEnd = true
+    val a = Iterator.continually(lead.next()).takeWhile(_.isDefined).flatten.toVector
+    lead.close()
+    val follow = Session(model, prompt, 10, chat.stops, cache, Nil)
+    val b = Iterator.continually(follow.next()).takeWhile(_.isDefined).flatten.toVector
+    assertEquals(follow.timing.cachedTokens, prompt.length - 1)
+    assertEquals(b, a)
+    follow.close()
+
   for repo <- Seq("mlx-community/Qwen3-4B-4bit", "mlx-community/Qwen3.5-9B-MLX-4bit") do
     test(s"$repo: a prefix kept, reused, the same tokens"):
       val dir = Models.snapshot(repo)
