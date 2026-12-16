@@ -233,6 +233,7 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
           if !mark then
             if checkpoint != null then cache.nn.remove(checkpoint.nn)
             checkpoint = prompt.take(at)
+      measure()
       prompt.length - at > 1
 
   /** the next token, or none: the end of the turn (a stop token, not given), or `maxTokens` made */
@@ -317,9 +318,16 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
   private def keepNow(): Unit =
     cache.nn.add(prompt ++ fed, state.nn.snapshot())
 
+  /** WHAT ITS STATE HOLDS on the GPU (`Model.Bytes`), as of its last prefill chunk or its last 32nd token: set on the
+   * MLX thread, read on any (a status reads it, never the arrays) */
+  @volatile private var bytesNow = Model.Bytes(0L, 0L, 0L)
+  def stateBytes: Model.Bytes = bytesNow
+  private def measure(): Unit = if state != null then bytesNow = state.nn.bytes
+
   /** a token given: the end at a stop token or `maxTokens` */
   private def give(token: Int): Option[Int] =
     made += 1
+    if made % 32 == 0 then measure()
     if stops(token) || made >= maxTokens then
       endAt = System.nanoTime()
       finished = true

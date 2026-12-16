@@ -81,6 +81,8 @@ final class LinearState:
     restore(snap)
     if c0 != null then own.release(c0.nn)
     if s0 != null then own.release(s0.nn)
+  /** its arrays' bytes: the state, the convolution's window, a pass recorded (on the MLX thread) */
+  def bytes: Long = Seq(conv, state, steps, input).map(a => if a == null then 0L else a.nn.nbytes).sum
   def close(): Unit = own.close()
 
 object LinearState:
@@ -258,6 +260,7 @@ final class Qwen35 private (val config: Qwen35Config, weights: Map[String, Arr],
 
   /** a KV cache for a full attention layer, a recurrent state for a linear one */
   final class State(val caches: Vector[KvCache | LinearState]) extends Model.State:
+    override def bytes: Model.Bytes = Qwen35.bytesOf(caches)
     def close(): Unit = caches.foreach { case c: KvCache => c.close(); case l: LinearState => l.close() }
     def snapshot(): Model.Snapshot = Snapshot(caches.map { case c: KvCache => c.snapshot(); case l: LinearState =>
       l.snapshot() })
@@ -588,6 +591,12 @@ final class Qwen35 private (val config: Qwen35Config, weights: Map[String, Arr],
     Mlx.clearCache()
 
 object Qwen35:
+  /** what a hybrid model's caches hold (KV and recurrent layers) */
+  def bytesOf(caches: Vector[KvCache | LinearState]): Model.Bytes =
+    caches.foldLeft(Model.Bytes(0L, 0L, 0L)) {
+      case (b, c: KvCache) => b + c.bytes
+      case (b, l: LinearState) => b + Model.Bytes(0L, 0L, l.bytes)
+    }
   private final case class Place(at: Vector[Int | LinearState.Snap], state: Qwen35#State) extends Model.Checkpoint:
     def close(): Unit =
       at.foreach { case s: LinearState.Snap => s.close(); case _ => () }

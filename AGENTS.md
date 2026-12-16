@@ -26,6 +26,10 @@ Apple's MLX from Scala 3 on two platforms, one model code: the JVM through FFM (
   NOT every turn's (a 60k conversation wrote 31 GB in one run).
   Also kept (memory only): the state after an answer (its stop token fed, fed now if a pass did not) and just after an
   anchor token (`Chat.anchors`: `<tool_call>`) — the next turn of an agent begins there.
+- LIVE STATE SIZE (2026-12-16): `Model.State.bytes` (`Model.Bytes`: KV blocks, `kvShared` of them a snapshot holds
+  too, and the rest — recurrent, PLE, indexer), on the MLX thread; `Session.stateBytes` keeps it as of the last prefill
+  chunk and every 32nd token, readable on any thread (okay-mlx's /admin/status). A cache's blocks are alike: one
+  array read, then integers.
 - MTP (`Mtp`, `Session(drafts = k)`): Qwen3.5/3.6's own draft layer. mlx-community leaves `mtp.*` out; `mtpFetch`
   (JVM test main, `llm/.jvm`) reads them from the original checkpoint by byte ranges, quantizes them as the model
   (ALL norms +1, also `pre_fc_norm_*`: zero-centred), writes ~/.cache/mlx-scala/mtp/<models--org--name>/

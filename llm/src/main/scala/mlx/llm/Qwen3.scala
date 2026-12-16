@@ -144,6 +144,15 @@ final class KvCache(kvHeads: Int, headDim: Int, snapBits: Int = 0) extends Model
       off = snap.offset
       tmp.close()
 
+  /** its blocks' bytes, and those of them a snapshot shares too (on the MLX thread) */
+  def bytes: Model.Bytes =
+    if table.isEmpty then Model.Bytes(0L, 0L, 0L)
+    else
+      // every block of a cache is alike: one read of the arrays, then integers
+      if blockBytes == 0L then blockBytes = store.k(table(0)).nbytes + store.v(table(0)).nbytes
+      val shared = table.count(id => store.refsOf(id) > 1)
+      Model.Bytes(table.length * blockBytes, shared * blockBytes, 0L)
+  private var blockBytes = 0L
   def close(): Unit = releaseAll()
 
   /** for tests: the blocks of the table and how many holders each has */
@@ -381,6 +390,7 @@ final class Qwen3 private (val config: Qwen3Config, weights: Map[String, Arr], o
   /** a KV cache a layer */
   final class State(val caches: Vector[KvCache]) extends Model.State:
     def close(): Unit = caches.foreach(_.close())
+    override def bytes: Model.Bytes = caches.foldLeft(Model.Bytes(0L, 0L, 0L))(_ + _.bytes)
     def snapshot(): Model.Snapshot = Snapshot(caches.map(_.snapshot()))
     // a cache of keys and values goes back to any place: its offset
     def checkpoint(): Model.Checkpoint = Qwen3.Offsets(caches.map(_.offset))

@@ -5,6 +5,12 @@ import scala.collection.mutable.ArrayBuffer
 /** an array's element type: mlx_dtype's numbering */
 enum Dtype:
   case Bool, UInt8, UInt16, UInt32, UInt64, Int8, Int16, Int32, Int64, Float16, Float32, Float64, BFloat16, Complex64
+  /** an element's bytes */
+  def bytes: Int = this match
+    case Bool | UInt8 | Int8 => 1
+    case UInt16 | Int16 | Float16 | BFloat16 => 2
+    case UInt32 | Int32 | Float32 => 4
+    case _ => 8
 
 /** AN MLX ARRAY: a handle, lazy until evaluated, owned by a scope — freed when it closes, unless moved to another */
 final class Arr private[mlx] (private[mlx] val h: Long, private[mlx] var owner: Scope):
@@ -12,6 +18,8 @@ final class Arr private[mlx] (private[mlx] val h: Long, private[mlx] var owner: 
   def dim(i: Int): Int = Okm.dim(h, if i < 0 then ndim + i else i)
   def shape: Vector[Int] = Vector.tabulate(ndim)(dim)
   def dtype: Dtype = Dtype.fromOrdinal(Okm.dtype(h))
+  /** what its elements take, bytes (on the thread that owns it: it reads the array) */
+  def nbytes: Long = shape.foldLeft(dtype.bytes.toLong)(_ * _)
   /** computed now */
   def eval(): this.type = { check(Okm.eval(h)); this }
   /** computed in the background: a later `eval` or `item` waits for it */

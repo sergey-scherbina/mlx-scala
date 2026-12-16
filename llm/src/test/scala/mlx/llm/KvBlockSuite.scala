@@ -140,3 +140,32 @@ class KvBlockSuite extends munit.FunSuite:
     snap.close()
     state.close()
     model.close()
+
+  test("a live cache's bytes: its blocks, and those a snapshot shares; a write after it unshares the tail"):
+    given Scope = new Scope
+    val c = KvCache(kv, hd)
+    assertEquals(c.bytes, Model.Bytes(0L, 0L, 0L))
+    val n = 2 * KvCache.block + 7
+    feed(c, 0, n, 1)
+    val block = 2L * kv * KvCache.block * hd * 4 // keys and values, float32
+    assertEquals(c.bytes, Model.Bytes(3 * block, 0L, 0L))
+    val snap = c.snapshot()
+    assertEquals(c.bytes, Model.Bytes(3 * block, 3 * block, 0L))
+    feed(c, n, 1, 2) // the tail block copied before the write
+    assertEquals(c.bytes, Model.Bytes(3 * block, 2 * block, 0L))
+    snap.close()
+    assertEquals(c.bytes, Model.Bytes(3 * block, 0L, 0L))
+
+  test("Qwen3-4B: a session tells what its state holds — one block a layer for a short conversation"):
+    val dir = Models.snapshot("mlx-community/Qwen3-4B-4bit")
+    assume(dir.isDefined, "mlx-community/Qwen3-4B-4bit is not in the HuggingFace cache")
+    val chat = Chat.load(dir.get)
+    val model = Model.load(dir.get, mapped = true)
+    val prompt = chat.ask("Count from one to fifty.", Map("enable_thinking" -> false))
+    val s = Session(model, prompt, 40, _ => false)
+    assertEquals(s.stateBytes, Model.Bytes(0L, 0L, 0L))
+    while s.next().nonEmpty do ()
+    // 36 layers, 8 KV heads of 128, 2-byte elements: one 256-position block each, keys and values
+    assertEquals(s.stateBytes, Model.Bytes(36L * 2 * 8 * KvCache.block * 128 * 2, 0L, 0L))
+    s.close()
+    model.close()

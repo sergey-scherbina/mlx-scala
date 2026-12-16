@@ -231,6 +231,7 @@ final class PleState(history: Array[Int]):
   val scope = new Scope
   var tokens: Array[Int] = history
   var window: Arr | Null = null
+  def bytes: Long = if window == null then 0L else window.nn.nbytes
   def snapshot(): PleState.Snap =
     val sc = new Scope
     PleState.Snap(sc, tokens, if window == null then null else window.nn.retain(sc))
@@ -253,6 +254,7 @@ final class IndexState:
   var raw: Arr | Null = null
   var blocks: Arr | Null = null
   var count = 0
+  def bytes: Long = (if raw == null then 0L else raw.nn.nbytes) + (if blocks == null then 0L else blocks.nn.nbytes)
   def snapshot(): IndexState.Snap =
     val sc = new Scope
     IndexState.Snap(sc, if raw == null then null else raw.nn.retain(sc), if blocks == null then null else blocks.nn.retain(sc),
@@ -295,6 +297,8 @@ final class Qwen4State(val caches: Vector[LinearState | KvCache], val ple: Map[I
     ple.values.foreach(_.close())
     index.values.foreach(_.close())
   def offset: Int = caches.collectFirst { case c: KvCache => c.offset }.getOrElse(0)
+  override def bytes: Model.Bytes =
+    Qwen35.bytesOf(caches) + Model.Bytes(0L, 0L, ple.values.map(_.bytes).sum + index.values.map(_.bytes).sum)
   def snapshot(): Model.Snapshot = Qwen4.Snapshot(
     caches.map { case c: KvCache => c.snapshot(); case l: LinearState => l.snapshot() },
     ple.view.mapValues(_.snapshot()).toMap, index.view.mapValues(_.snapshot()).toMap)

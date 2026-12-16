@@ -67,6 +67,14 @@ object Model:
     def rewind(c: Checkpoint, keep: Int): Boolean
     /** cut back to `at` positions (a snapshot past the prompt reused): whether it could — a recurrent state cannot */
     def truncate(at: Int): Boolean = false
+    /** what it holds on the GPU now (`Model.Bytes`) — on the MLX thread: it reads the arrays */
+    def bytes: Bytes = Bytes(0L, 0L, 0L)
+  /** a live state's memory, bytes: its KV blocks (`kvShared` of them also held by a snapshot of the prefix
+   * cache: counted once on the GPU, twice if both are added up) and the rest — recurrent states, PLE windows, indexer
+   * keys */
+  final case class Bytes(kv: Long, kvShared: Long, other: Long):
+    def total: Long = kv + other
+    def +(b: Bytes): Bytes = Bytes(kv + b.kv, kvShared + b.kvShared, other + b.other)
   /** a draft layer's state: its positions so far, set back to drop the guesses past them */
   trait Draft:
     def offset: Int
