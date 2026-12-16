@@ -2,7 +2,6 @@ package mlx.llm
 
 import java.nio.channels.FileChannel
 import java.nio.file.{Files, Path, StandardCopyOption, StandardOpenOption}
-import java.security.MessageDigest
 import scala.collection.mutable
 import okay.effects.json.Json
 import mlx.*
@@ -309,7 +308,7 @@ final class ContextLog(val dir: Path, model: Model):
           Seq(s"$layer.k" -> slice(k, Seq(0, 0, 0, 0), Seq(1, k.dim(1), n, k.dim(3))),
             s"$layer.v" -> slice(v, Seq(0, 0, 0, 0), Seq(1, v.dim(1), n, v.dim(3))))
         }
-        val tmp = blocksDir.resolve(s"tmp-${java.util.UUID.randomUUID()}.safetensors")
+        val tmp = blocksDir.resolve(s"tmp-${PrefixStore.unique()}.safetensors")
         Mlx.saveSafetensors(tmp.toString, tensors,
           Map("mlx-scala" -> "context block 1", "positions" -> g.head._4.toString))
         val h = PrefixStore.fileHash(tmp)
@@ -379,12 +378,12 @@ object ContextLog:
 
   /** the hash of a token chain: chain(h, ts) after h and the tokens ts */
   def chain(h: String, tokens: Array[Int]): String =
-    val md = MessageDigest.getInstance("SHA-256")
+    val md = mlx.Sha256()
     md.update(h.getBytes("UTF-8"))
     val buf = java.nio.ByteBuffer.allocate(tokens.length * 4).order(java.nio.ByteOrder.LITTLE_ENDIAN)
     tokens.foreach(t => buf.putInt(t))
     md.update(buf.array())
-    PrefixStore.hex(md.digest)
+    PrefixStore.hex(md.digest())
 
   private def jsonOf(s: Snapshot): Json =
     val fields = Seq[(String, Json)](

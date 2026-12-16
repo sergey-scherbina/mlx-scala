@@ -1,7 +1,6 @@
 package mlx.llm
 
 import java.nio.file.{Files, Path, StandardCopyOption}
-import java.security.MessageDigest
 import scala.collection.mutable
 import okay.effects.json.Json
 import mlx.*
@@ -180,7 +179,7 @@ final class PrefixStore(val dir: Path, model: Model, val budget: Long = 4L << 30
               s"$layer.v" -> slice(v, Seq(0, 0, 0, 0), Seq(1, v.dim(1), n, v.dim(3))))
           }
           // MLX adds .safetensors to a name without it: the temporary one ends with it, and the move is atomic
-          val tmp = blocksDir.resolve(s"tmp-${java.util.UUID.randomUUID()}.safetensors")
+          val tmp = blocksDir.resolve(s"tmp-${PrefixStore.unique()}.safetensors")
           Mlx.saveSafetensors(tmp.toString, tensors,
             Map("mlx-scala" -> "block 1", "positions" -> g.head._4.toString))
           val h = fileHash(tmp)
@@ -294,9 +293,15 @@ object PrefixStore:
           j("offset").int, j("layers").list.map(_.int), j("blocks").list.map(_.string)))
     catch case _: Exception => None
 
+  private val made = new java.util.concurrent.atomic.AtomicLong
+  private val run = java.lang.Long.toHexString(new java.util.Random().nextLong())
+  /** a name no other writer takes: a random word of this process, the time, a counter (UUID.randomUUID needs
+   * SecureRandom and ProcessHandle has no pid on Scala Native) */
+  private[llm] def unique(): String = s"$run-${System.nanoTime()}-${made.incrementAndGet()}"
+
   /** a file's content hash: what a block is named by (the bytes written, so no value is converted to hash it) */
   private[llm] def fileHash(p: Path): String =
-    val md = MessageDigest.getInstance("SHA-256")
+    val md = mlx.Sha256()
     val in = Files.newInputStream(p)
     try
       val buf = new Array[Byte](1 << 20)
@@ -305,7 +310,7 @@ object PrefixStore:
         md.update(buf, 0, n)
         n = in.read(buf)
     finally in.close()
-    hex(md.digest)
+    hex(md.digest())
 
   private[llm] def hex(bs: Array[Byte]): String =
     val sb = new StringBuilder(bs.length * 2)
