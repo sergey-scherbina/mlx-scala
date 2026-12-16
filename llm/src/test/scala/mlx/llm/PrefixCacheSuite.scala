@@ -10,6 +10,36 @@ class PrefixCacheSuite extends munit.FunSuite:
   private def msg(role: String, text: String) = Json.obj("role" -> Json.Str(role), "content" -> Json.Str(text))
   private val system = msg("system", "You are a terse assistant. " + "Answer in one short sentence. " * 40)
 
+  test("size and bytes are numbers kept as the entries change: a closed snapshot is never asked"):
+    final class Once(n: Long) extends Model.Snapshot:
+      var closed = false
+      val bytes: Long = n
+      def close(): Unit = closed = true
+      def tensors(using mlx.Scope): Vector[(String, mlx.Arr)] = Vector.empty
+      def meta: Map[String, String] = Map.empty
+    val c = PrefixCache(10L)
+    val (a, b, b2, d) = (Once(3), Once(4), Once(5), Once(6))
+    c.add(Array(1), a)
+    c.add(Array(1, 2), b)
+    assertEquals((c.size, c.bytes), (2, 7L))
+    c.add(Array(1, 2), b2)                       // the same tokens: replaced
+    assert(b.closed)
+    assertEquals((c.size, c.bytes), (2, 8L))
+    c.add(Array(1, 2, 3), d)                     // 14 over 10: the least recently used dropped until 10 or less
+    assert(a.closed && b2.closed)
+    assertEquals((c.size, c.bytes), (1, 6L))
+    c.add(Array(7), Once(1))
+    assertEquals((c.size, c.bytes), (2, 7L))
+    c.budget = 2L
+    assertEquals(c.trim(), 6L)
+    assert(d.closed)
+    assertEquals((c.size, c.bytes), (1, 1L))
+    c.remove(Array(7))
+    assertEquals((c.size, c.bytes), (0, 0L))
+    c.add(Array(9), Once(2))
+    c.clear()
+    assertEquals((c.size, c.bytes), (0, 0L))
+
   test("the budget smaller: the least recently used dropped now, not at the next add"):
     final class FakeSnap(n: Long) extends Model.Snapshot:
       var closed = false
