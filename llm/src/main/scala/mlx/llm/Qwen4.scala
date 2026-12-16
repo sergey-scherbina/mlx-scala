@@ -210,8 +210,9 @@ object Qwen4:
   /** a prefill chunk past the indexer's budget attends over each query's own gathered keys (not a mask over all keys) */
   @volatile var gatherPrefill = true
   /** a prefill chunk past the indexer's budget attends in ONE fused kernel over the selected blocks (Qsa.scala), ahead
-   * of the gather and the mask */
-  @volatile var qsaKernel = true
+   * of the gather and the mask. OFF unless MLX_SCALA_QSA=1: on a 12k-token prompt it gave another first token than
+   * mlx_vlm (1919 for 2064, Qwen4Suite), the gather path the same one */
+  @volatile var qsaKernel = sys.env.get("MLX_SCALA_QSA").contains("1")
   /** query heads of one KV head a Qsa threadgroup serves: K and V once for all of them (2 is the measured best) */
   @volatile var qsaHeads = 2
   /** queries per gathered group */
