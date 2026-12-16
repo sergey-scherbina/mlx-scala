@@ -178,7 +178,7 @@ object Qwen4:
   /** a state kept: each layer's cache (KV or linear), each PLE layer's and each indexer's */
   final class Snapshot(val snaps: Vector[KvCache.Snap | LinearState.Snap], val ple: Map[Int, PleState.Snap],
       val index: Map[Int, IndexState.Snap], owner: Scope | Null = null) extends Model.Snapshot:
-    def bytes: Long = snaps.map { case k: KvCache.Snap => k.bytes; case l: LinearState.Snap => l.bytes }.sum +
+    val bytes: Long = snaps.map { case k: KvCache.Snap => k.bytes; case l: LinearState.Snap => l.bytes }.sum +
       ple.values.map(_.bytes).sum + index.values.map(_.bytes).sum
     def close(): Unit =
       snaps.foreach { case k: KvCache.Snap => k.close(); case l: LinearState.Snap => l.close() }
@@ -238,7 +238,7 @@ final class PleState(history: Array[Int]):
 
 object PleState:
   final class Snap(private[llm] val scope: Scope, val tokens: Array[Int], private[llm] val window: Arr | Null):
-    def bytes: Long = if window == null then 0L else window.nn.shape.product * 2L
+    val bytes: Long = if window == null then 0L else window.nn.shape.product * 2L
     def close(): Unit = scope.close()
 
 /** a full-attention layer's INDEXER state: the raw index keys of every position [1, L, d], and the keys of the
@@ -278,7 +278,8 @@ final class IndexState:
 object IndexState:
   final class Snap(private[llm] val scope: Scope, private[llm] val raw: Arr | Null, private[llm] val blocks: Arr | Null,
       val count: Int):
-    def bytes: Long = (if raw == null then 0L else raw.nn.shape.product * 2L) + (if blocks == null then 0L else blocks.nn.shape.product * 2L)
+    val bytes: Long = (if raw == null then 0L else raw.nn.shape.product * 2L) +
+      (if blocks == null then 0L else blocks.nn.shape.product * 2L)
     def close(): Unit = scope.close()
 
 /** Qwen4's state: a layer's cache (linear state or KV) and each PLE and indexer layer's */

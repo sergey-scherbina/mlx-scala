@@ -287,7 +287,7 @@ final class Qwen35 private (val config: Qwen35Config, weights: Map[String, Arr],
     linearValueDim) + 4L * linearValueHeads * linearValueDim * linearKeyDim
   private final class Snapshot(val snaps: Vector[KvCache.Snap | LinearState.Snap], owner: Scope | Null = null)
       extends Model.Snapshot:
-    def bytes: Long = snaps.map { case k: KvCache.Snap => k.bytes; case _: LinearState.Snap => linearBytes }.sum
+    val bytes: Long = snaps.map { case k: KvCache.Snap => k.bytes; case _: LinearState.Snap => linearBytes }.sum
     def close(): Unit =
       snaps.foreach { case k: KvCache.Snap => k.close(); case l: LinearState.Snap => l.close() }
       if owner != null then owner.nn.close()

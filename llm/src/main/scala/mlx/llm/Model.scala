@@ -75,7 +75,8 @@ object Model:
   /** a state's place, kept for a while */
   trait Checkpoint:
     def close(): Unit
-  /** a state kept: what it holds on the GPU, about */
+  /** a state kept: what it holds on the GPU, about — a number fixed when it is made (on the MLX thread), so any
+   * thread may read it: a status must not touch the arrays (a snapshot closed meanwhile crashed the gateway) */
   trait Snapshot:
     def bytes: Long
     def close(): Unit

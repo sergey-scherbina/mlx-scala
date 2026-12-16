@@ -290,7 +290,7 @@ object KvCache:
       headDim: Int, private[llm] val quant: Quant | Null = null, private[llm] val store: Blocks | Null = null,
       private[llm] val table: Array[Int] | Null = null):
     private var closed = false
-    def bytes: Long =
+    val bytes: Long =
       if quant == null then 2L * offset * kvHeads * headDim * 2
       else (2L * offset * kvHeads * headDim * (quant.nn.bits / 8.0 + 4.0 / group)).toLong
     def close(): Unit =
@@ -394,7 +394,7 @@ final class Qwen3 private (val config: Qwen3Config, weights: Map[String, Arr], o
         caches.foreach(_.offset = at)
         true
   private final class Snapshot(val snaps: Vector[KvCache.Snap], owner: Scope | Null = null) extends Model.Snapshot:
-    def bytes: Long = snaps.map(_.bytes).sum
+    val bytes: Long = snaps.map(_.bytes).sum
     def close(): Unit = { snaps.foreach(_.close()); if owner != null then owner.nn.close() }
     def tensors(using Scope): Vector[(String, Arr)] = snaps.zipWithIndex.flatMap((sn, i) => sn.tensors(i))
     def meta: Map[String, String] = snaps.zipWithIndex.flatMap((sn, i) => sn.meta(i)).toMap
