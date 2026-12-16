@@ -87,7 +87,10 @@ final class LinearState:
 
 object LinearState:
   final class Snap(private[llm] val scope: Scope, private[llm] val conv: Arr | Null,
-      private[llm] val state: Arr | Null, val bytes: Long = 0L):
+      private[llm] val state: Arr | Null):
+    /** its arrays' bytes, read where it is made (the MLX thread): Qwen4's snapshots said 0 here — ~65 MB a snapshot of
+     * delta-rule states unseen, a prefix cache of 100 held 8.3 GB while it counted 1.0 and its budget never acted */
+    val bytes: Long = (if conv == null then 0L else conv.nn.nbytes) + (if state == null then 0L else state.nn.nbytes)
     def close(): Unit = scope.close()
     def tensors(i: Int): Vector[(String, Arr)] =
       (if conv == null then Vector.empty else Vector(s"$i.conv" -> conv.nn)) ++
@@ -286,11 +289,9 @@ final class Qwen35 private (val config: Qwen35Config, weights: Map[String, Arr],
       exact || keep == 0
     private[llm] def stopRecording(): Unit =
       caches.foreach { case l: LinearState => l.recording = false; l.forget(); case _ => () }
-  private val linearBytes = 2L * (convKernel - 1) * (2 * linearKeyHeads * linearKeyDim + linearValueHeads *
-    linearValueDim) + 4L * linearValueHeads * linearValueDim * linearKeyDim
   private final class Snapshot(val snaps: Vector[KvCache.Snap | LinearState.Snap], owner: Scope | Null = null)
       extends Model.Snapshot:
-    val bytes: Long = snaps.map { case k: KvCache.Snap => k.bytes; case _: LinearState.Snap => linearBytes }.sum
+    val bytes: Long = snaps.map { case k: KvCache.Snap => k.bytes; case l: LinearState.Snap => l.bytes }.sum
     override def kvSnaps: Vector[KvCache.Snap] = snaps.collect { case k: KvCache.Snap => k }
     def close(): Unit =
       snaps.foreach { case k: KvCache.Snap => k.close(); case l: LinearState.Snap => l.close() }

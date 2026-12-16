@@ -191,3 +191,12 @@ class KvBlockSuite extends munit.FunSuite:
     assertEquals(cache.bytes, 4 * block)
     cache.remove(Array(1, 2))
     assertEquals(cache.bytes, 0L)
+
+  test("a linear layer's snapshot tells its bytes: the convolution's window and the delta rule's state"):
+    given Scope = new Scope
+    val l = LinearState()
+    l.keep(Mlx.zeros(Seq(1, 3, 64), Dtype.BFloat16), Mlx.zeros(Seq(1, 4, 16, 128), Dtype.Float32))
+    val s = l.snapshot()
+    assertEquals(s.bytes, 3L * 64 * 2 + 4L * 16 * 128 * 4)
+    s.close()
+    l.close()
