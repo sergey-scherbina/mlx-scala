@@ -12,14 +12,27 @@ final class PrefixCache(var budget: Long = 4L << 30, val store: PrefixStore | Nu
   private final class Entry(val tokens: Array[Int], val snapshot: Model.Snapshot)
   private val entries = mutable.ArrayBuffer.empty[Entry]     // the most recently used last
 
-  def size: Int = entries.size
-  def bytes: Long = entries.iterator.map(_.snapshot.bytes).sum
+  // the totals as numbers, set where the entries change (the MLX thread): read from any thread (a status) without
+  // touching the entries or a snapshot's arrays
+  @volatile private var count = 0
+  @volatile private var held = 0L
+  def size: Int = count
+  def bytes: Long = held
+  private def put(e: Entry): Unit =
+    entries += e
+    held += e.snapshot.bytes
+    count = entries.size
+  private def drop(i: Int): Unit =
+    val e = entries.remove(i)
+    held -= e.snapshot.bytes
+    count = entries.size
+    e.snapshot.close()
 
   /** the budget smaller (another gateway on the machine needs the memory): the least recently used dropped NOW, not
    * at the next add. The bytes given back */
   def trim(): Long =
     val before = bytes
-    while bytes > budget && entries.size > 1 do entries.remove(0).snapshot.close()
+    while bytes > budget && entries.size > 1 do drop(0)
     before - bytes
 
   /** the prefix kept for `prompt`: with `atOrPast`, the smallest snapshot at or past its end whose tokens begin the
@@ -67,9 +80,9 @@ final class PrefixCache(var budget: Long = 4L << 30, val store: PrefixStore | Nu
   private def keep(tokens: Array[Int], snapshot: Model.Snapshot): Unit =
     entries.indexWhere(e => e.tokens.sameElements(tokens)) match
       case -1 =>
-      case i => entries.remove(i).snapshot.close()
-    entries += Entry(tokens, snapshot)
-    while bytes > budget && entries.size > 1 do entries.remove(0).snapshot.close()
+      case i => drop(i)
+    put(Entry(tokens, snapshot))
+    while bytes > budget && entries.size > 1 do drop(0)
 
   /** EVERY SNAPSHOT IN MEMORY, written to the store (those on disk already are skipped), the least recently used first so
    * the most recent are the newest files when the store's budget drops the oldest: called before the model is closed
@@ -86,11 +99,13 @@ final class PrefixCache(var budget: Long = 4L << 30, val store: PrefixStore | Nu
   def remove(tokens: Array[Int]): Unit =
     entries.indexWhere(e => e.tokens.sameElements(tokens)) match
       case -1 =>
-      case i => entries.remove(i).snapshot.close()
+      case i => drop(i)
 
   def clear(): Unit =
     entries.foreach(_.snapshot.close())
     entries.clear()
+    held = 0L
+    count = 0
 
 object PrefixCache:
   def startsWith(a: Array[Int], prefix: Array[Int]): Boolean =
