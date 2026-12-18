@@ -67,6 +67,8 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
   // a pass taking no guess: that many steps without guessing, doubling while they keep failing
   private var resting = 0
   private var misses = 0
+  /** tokens a port forced (jump-forward): taken without a pick, fed with the next pass */
+  var jumped = 0
   /** guesses checked, taken, and passes made */
   var guessed = 0
   var taken = 0
@@ -290,7 +292,15 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
           b.foreach(port.nn.took)
           ready ++= b
         }
-        val more = token +: chosen.getOrElse(Array.empty[Int])
+        // JUMP-FORWARD: what the port allows only one way taken now, fed in the same pass (no stop token forced, and
+        // room left for the model's own pick after them)
+        val jump =
+          if chosen.isDefined then Array.emptyIntArray
+          else port.nn.forced.takeWhile(t => !stops(t)).take(math.max(0, maxTokens - made - 2))
+        jump.foreach(port.nn.took)
+        ready ++= jump
+        jumped += jump.length
+        val more = (token +: chosen.getOrElse(Array.empty[Int])) ++ jump
         y = if made + more.length < maxTokens then step(Scope(carry)(ints(more, 1, more.length))) else null
         if y != null then fedMore(more)
       else if batch != null && !checking then

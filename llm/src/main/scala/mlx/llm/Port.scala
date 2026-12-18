@@ -16,6 +16,10 @@ trait Port:
    * then ranks the logits and asks it for the best few (`Generate.masked`) — the best allowed token of a greedy pick
    * exactly, a sampled one among the best allowed. None: only `allowed` */
   def check: Option[Int => Boolean] = None
+  /** JUMP-FORWARD: the tokens the port allows ONLY ONE WAY after the last taken (a grammar's fixed keys, brackets,
+   * a closing marker) — taken as they are, no pick, all fed in the next pass together with the token just read (one
+   * pass for many tokens). Each then told to `took`. Empty: none forced */
+  def forced: Array[Int] = Array.emptyIntArray
 
 /**
  * EXACT QUOTES: between the markers `open` and `close` (token sequences), every token continues a span of `source`
@@ -38,6 +42,9 @@ final class Quote(source: Array[Int], open: Array[Int], close: Array[Int],
   private var copied = Vector.empty[Int]
 
   def inside: Boolean = matches != null || closing > 0
+
+  /** the close marker's rest once its first token is taken: one way only */
+  override def forced: Array[Int] = if closing > 0 then close.drop(closing) else Array.emptyIntArray
 
   def allowed: Option[Array[Int]] =
     if closing > 0 then Some(Array(close(closing)))
