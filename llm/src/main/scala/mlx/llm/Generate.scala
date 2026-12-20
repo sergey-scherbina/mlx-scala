@@ -282,28 +282,11 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
           fedMore(Array(token))
       else if port != null && (batch == null || !batch.nn.crowded(this)) then
         // a port: the token read first, told to it, then the next step built under its mask (no overlap); with other
-        // sessions decoding it joins their rounds instead (below): one pass for all, its pick masked, no jump there
+        // sessions decoding it joins their rounds instead (below): one pass for all, its pick masked
         val token = current.itemInt
         carry.release(current)
         port.nn.took(token)
-        ready += token
-        val alts = if made + 1 < maxTokens then port.nn.choices.map(_.filter(_.nonEmpty)).filter(_.nonEmpty) else None
-        val chosen = alts.map(best(token, _))
-        chosen.foreach { b =>
-          b.foreach(port.nn.took)
-          ready ++= b
-        }
-        // JUMP-FORWARD: what the port allows only one way taken now, fed in the same pass (no stop token forced, and
-        // room left for the model's own pick after them)
-        val jump =
-          if chosen.isDefined then Array.emptyIntArray
-          else port.nn.forced.takeWhile(t => !stops(t)).take(math.max(0, maxTokens - made - 2))
-        jump.foreach(port.nn.took)
-        ready ++= jump
-        jumped += jump.length
-        val more = (token +: chosen.getOrElse(Array.empty[Int])) ++ jump
-        y = if made + more.length < maxTokens then step(Scope(carry)(ints(more, 1, more.length))) else null
-        if y != null then fedMore(more)
+        afterRead(token)
       else if batch != null && !checking then
         // BATCHED: a round gives a token to every session decoding plainly on this model, this one among them
         batch.nn.join(this)
@@ -322,6 +305,29 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
           if resting > 0 then resting -= 1
       if made == 0 then firstAt = System.nanoTime()
       give(ready.dequeue())
+
+  /** A PORT'S TOKEN READ (and told to it): the port's choices or its forced tokens taken after it, then the next step
+   * built under its mask over all of them in one pass */
+  private def afterRead(token: Int): Unit =
+    val before = made + ready.length   // alone: none ready; in a round: what it has not been asked for yet
+    ready += token
+    val alts = if before + 1 < maxTokens then port.nn.choices.map(_.filter(_.nonEmpty)).filter(_.nonEmpty) else None
+    val chosen = alts.map(best(token, _))
+    chosen.foreach { b =>
+      b.foreach(port.nn.took)
+      ready ++= b
+    }
+    // JUMP-FORWARD: what the port allows only one way taken now, fed in the same pass (no stop token forced, and
+    // room left for the model's own pick after them)
+    val jump =
+      if chosen.isDefined then Array.emptyIntArray
+      else port.nn.forced.takeWhile(t => !stops(t)).take(math.max(0, maxTokens - before - 2))
+    jump.foreach(port.nn.took)
+    ready ++= jump
+    jumped += jump.length
+    val more = (token +: chosen.getOrElse(Array.empty[Int])) ++ jump
+    y = if before + more.length < maxTokens then step(Scope(carry)(ints(more, 1, more.length))) else null
+    if y != null then fedMore(more)
 
   /** tokens made fed to the state: kept (`cache`) when one of them is an anchor */
   private def fedMore(tokens: Array[Int]): Unit =
@@ -518,10 +524,22 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
   // A PORT IN A ROUND: its pending pick read and told to the port BEFORE its next pick is masked (the mask is of the
   // state after it), so `settle` does not read or tell it again
   private var readAhead = -1
-  private[llm] def readFirst(): Unit =
-    if port != null && y != null then
+  /** read and told; whether it takes ITS OWN PASS this time instead of a row of the round: the port then forces
+   * tokens or offers choices (several tokens in one pass, as alone) */
+  private[llm] def readFirst(): Boolean =
+    if port == null || y == null then false
+    else
       readAhead = y.nn.itemInt
       port.nn.took(readAhead)
+      !stops(readAhead) && made + ready.length + 2 < maxTokens &&
+        (port.nn.forced.nonEmpty || port.nn.choices.exists(_.exists(_.nonEmpty)))
+  /** its own pass after `readFirst` said so: the token read, then what the port forces or chooses, in one step */
+  private[llm] def ownPass(): Unit =
+    val token = readAhead
+    readAhead = -1
+    carry.release(y.nn)
+    afterRead(token)
+    if y == null then due = true
   /** its pending pick [1, 1] — the input of the round's step — and the state it is fed to */
   private[llm] def pending: Arr = y.nn
   private[llm] def stateNow: Model.State = state.nn
@@ -604,7 +622,11 @@ final class Batch(model: Model):
     val alive = sessions.filter(!_.done)
     if alive.size > 1 then alive.foreach(_.goPlain())
     val members = alive.filter(_.member).toVector
-    val going = members.filter(_.wantsMore)
+    val wanting = members.filter(_.wantsMore)
+    // a port's member: its token read and told BEFORE its pick is masked; one its port forces tokens for (or offers
+    // choices) takes its own pass of them this time, not a row
+    val own = wanting.filter(_.readFirst())
+    val going = wanting.filterNot(own.contains)
     val nexts: Map[Session, Arr] =
       if going.isEmpty then Map.empty
       else
@@ -614,12 +636,12 @@ final class Batch(model: Model):
           val ids = concatenate(going.map(s => reshape(s.pending, 1, 1)), 1)
           val logits = model.stepMany(ids, going.map(_.stateNow))
           val v = logits.dim(-1)
-          going.foreach(_.readFirst())   // a port's member: its token told before its pick is masked
           going.zipWithIndex.map((s, r) =>
             s -> s.pick(slice(logits, Seq(0, r, 0), Seq(1, r + 1, v)))).toMap
         finally scope.close()
     rounds += 1
     stepped += going.length
-    members.foreach(s => s.settle(nexts.getOrElse(s, null)))
+    members.filterNot(own.contains).foreach(s => s.settle(nexts.getOrElse(s, null)))
+    own.foreach(_.ownPass())
     // alone again: the guesses come back for the next call (not for this round: a checking session is no member)
     if alive.size == 1 then alive.foreach(_.goSpec())

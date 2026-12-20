@@ -39,7 +39,7 @@ class JumpSuite extends munit.FunSuite:
     assertEquals(jumped.take(24), stepped.take(24))
     model.close()
 
-  test("Qwen3-4B: a port's session in a batch: its rounds masked, the forced part in place, the plain one unchanged"):
+  test("Qwen3-4B: a port's session in a batch: rows masked, the forced part its own pass, the plain one unchanged"):
     val dir = Models.snapshot("mlx-community/Qwen3-4B-4bit")
     assume(dir.isDefined, "Qwen3-4B is not in the HuggingFace cache")
     val chat = Chat.load(dir.get)
@@ -64,7 +64,9 @@ class JumpSuite extends munit.FunSuite:
       if open(2) then s2.next() match { case Some(t) => o2 += t; case None => open -= 2 }
     val (b1, b2) = (o1.result(), o2.result())
     println(s"batched port: ${tok.decode(b1)} (rounds ${batch.rounds}, stepped ${batch.stepped}, jumped ${s1.jumped})")
+    val j = s1.jumped
     s1.close(); s2.close()
+    assertEquals(j, fixed.length)   // in a batch too: its own pass of the forced tokens
     assertEquals(b1.slice(1, 1 + fixed.length), fixed.toVector)
     // bf16 batched rows against alone: the same greedy text for a while
     assertEquals(b1.take(20), a1.take(20))
