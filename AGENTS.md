@@ -67,3 +67,10 @@ on Native (`withEmbedResources`). Lines of code at most 120 characters.
   plain batch. `stepChoices` (the listwise loss over a trie) ALONE collapsed a frame reader (it asked about 766 of
   1004: the options' scores flattened) — use it beside the generative loss, not instead. Laws: `LoraBatchSuite` (a
   batch's, a trie's and the choices' losses against single passes, within 1%).
+- PORTS (2026-12-18/20): `Port.forced` — JUMP-FORWARD: tokens a port allows one way are taken without a pick and fed
+  in one pass with the token read (`Session.jumped`; JumpSuite). A port's session joins the `Batch` rounds when other
+  sessions decode (`Batch.crowded`): its pending token read and told to the port before its pick is masked
+  (`readFirst`); an OWN pass instead of a row only when it pays — choices, or a forced run at least the round's width
+  (an own pass delays every row about one pass, saves this session one a forced token). Alone: its own passes, as
+  before. Measured (Qwen3-4B, 3 grammar + 3 plain at once, the machine shared): 12.3–14.2 s → 9.8–11.6 s a lot.
+  Drafts and guesses stay off under a port.
