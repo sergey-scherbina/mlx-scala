@@ -38,3 +38,36 @@ class JumpSuite extends munit.FunSuite:
     // the same greedy text: one pass of many tokens and many passes of one agree (bf16: the first 24 at least)
     assertEquals(jumped.take(24), stepped.take(24))
     model.close()
+
+  test("Qwen3-4B: a port's session in a batch: its rounds masked, the forced part in place, the plain one unchanged"):
+    val dir = Models.snapshot("mlx-community/Qwen3-4B-4bit")
+    assume(dir.isDefined, "Qwen3-4B is not in the HuggingFace cache")
+    val chat = Chat.load(dir.get)
+    val model = Model.load(dir.get, mapped = true)
+    val tok = chat.tokenizer
+    val p1 = chat.ask("Write a short JSON object describing a cat, one key per line.", Map("enable_thinking" -> false))
+    val p2 = chat.ask("Explain in two sentences why the sky is blue.", Map("enable_thinking" -> false))
+    val fixed = tok.encode("{\n  \"name\": \"")
+    def alone(p: Array[Int], port: Port | Null): Vector[Int] =
+      val s = Session(model, p, 60, chat.stops, port = port)
+      val out = Iterator.continually(s.next()).takeWhile(_.isDefined).flatten.toVector
+      s.close(); out
+    val a1 = alone(p1, Fixed(fixed, 1, jump = false))
+    val a2 = alone(p2, null)
+    val batch = Batch(model)
+    val s1 = Session(model, p1, 60, chat.stops, port = Fixed(fixed, 1, jump = true), batch = batch)
+    val s2 = Session(model, p2, 60, chat.stops, batch = batch)
+    val (o1, o2) = (Vector.newBuilder[Int], Vector.newBuilder[Int])
+    var open = Set(1, 2)
+    while open.nonEmpty do
+      if open(1) then s1.next() match { case Some(t) => o1 += t; case None => open -= 1 }
+      if open(2) then s2.next() match { case Some(t) => o2 += t; case None => open -= 2 }
+    val (b1, b2) = (o1.result(), o2.result())
+    println(s"batched port: ${tok.decode(b1)} (rounds ${batch.rounds}, stepped ${batch.stepped}, jumped ${s1.jumped})")
+    s1.close(); s2.close()
+    assertEquals(b1.slice(1, 1 + fixed.length), fixed.toVector)
+    // bf16 batched rows against alone: the same greedy text for a while
+    assertEquals(b1.take(20), a1.take(20))
+    assertEquals(b2.take(20), a2.take(20))
+    assert(batch.stepped > batch.rounds, s"the port's session did not share the rounds: ${batch.stepped}/${batch.rounds}")
+    model.close()

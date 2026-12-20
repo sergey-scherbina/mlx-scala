@@ -280,8 +280,9 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
         else
           y = step(Scope(carry)(ints(Array(token), 1, 1)))
           fedMore(Array(token))
-      else if port != null then
-        // a port: the token read first, told to it, then the next step built under its mask (no overlap)
+      else if port != null && (batch == null || !batch.nn.crowded(this)) then
+        // a port: the token read first, told to it, then the next step built under its mask (no overlap); with other
+        // sessions decoding it joins their rounds instead (below): one pass for all, its pick masked, no jump there
         val token = current.itemInt
         carry.release(current)
         port.nn.took(token)
@@ -511,7 +512,16 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
   private[llm] def goSpec(): Unit =
     if !finished && port == null && wasChecking then checking = true
   private[llm] def member: Boolean =
-    port == null && !checking && !drafting && !finished && !due && y != null
+    !checking && !drafting && !finished && !due && y != null
+  /** decoding now (its prompt read, not ended): a port's session alone keeps its own passes, else joins the rounds */
+  private[llm] def decoding: Boolean = started && !finished && !due
+  // A PORT IN A ROUND: its pending pick read and told to the port BEFORE its next pick is masked (the mask is of the
+  // state after it), so `settle` does not read or tell it again
+  private var readAhead = -1
+  private[llm] def readFirst(): Unit =
+    if port != null && y != null then
+      readAhead = y.nn.itemInt
+      port.nn.took(readAhead)
   /** its pending pick [1, 1] — the input of the round's step — and the state it is fed to */
   private[llm] def pending: Arr = y.nn
   private[llm] def stateNow: Model.State = state.nn
@@ -522,7 +532,9 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
   /** the pending pick read into the tokens ready, the new one (or none) pending — as the plain step does */
   private[llm] def settle(next: Arr | Null): Unit =
     val current = y.nn
-    val token = current.itemInt
+    val token = if readAhead >= 0 then readAhead else current.itemInt
+    if readAhead < 0 && port != null then port.nn.took(token)
+    readAhead = -1
     y = next
     carry.release(current)
     ready += token
@@ -585,6 +597,8 @@ final class Batch(model: Model):
    * plain and join the rounds; alone again, a session's guesses come back */
   def leave(s: Session): Unit = sessions -= s
   def size: Int = sessions.size
+  /** another session decoding beside `s` (a port's session then joins the rounds) */
+  def crowded(s: Session): Boolean = sessions.exists(o => (o ne s) && o.decoding)
 
   def round(): Unit =
     val alive = sessions.filter(!_.done)
@@ -600,6 +614,7 @@ final class Batch(model: Model):
           val ids = concatenate(going.map(s => reshape(s.pending, 1, 1)), 1)
           val logits = model.stepMany(ids, going.map(_.stateNow))
           val v = logits.dim(-1)
+          going.foreach(_.readFirst())   // a port's member: its token told before its pick is masked
           going.zipWithIndex.map((s, r) =>
             s -> s.pick(slice(logits, Seq(0, r, 0), Seq(1, r + 1, v)))).toMap
         finally scope.close()
