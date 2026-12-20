@@ -524,15 +524,16 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
   // A PORT IN A ROUND: its pending pick read and told to the port BEFORE its next pick is masked (the mask is of the
   // state after it), so `settle` does not read or tell it again
   private var readAhead = -1
-  /** read and told; whether it takes ITS OWN PASS this time instead of a row of the round: the port then forces
-   * tokens or offers choices (several tokens in one pass, as alone) */
-  private[llm] def readFirst(): Boolean =
+  /** read and told; whether it takes ITS OWN PASS this time instead of a row of the round of `width` rows: the port
+   * offers choices, or forces `width` tokens or more (an own pass delays every row by about one pass and saves this
+   * session one pass a forced token but the first: worth it from `width` on; fewer ride along in the rounds) */
+  private[llm] def readFirst(width: Int): Boolean =
     if port == null || y == null then false
     else
       readAhead = y.nn.itemInt
       port.nn.took(readAhead)
       !stops(readAhead) && made + ready.length + 2 < maxTokens &&
-        (port.nn.forced.nonEmpty || port.nn.choices.exists(_.exists(_.nonEmpty)))
+        (port.nn.choices.exists(_.exists(_.nonEmpty)) || port.nn.forced.length >= width)
   /** its own pass after `readFirst` said so: the token read, then what the port forces or chooses, in one step */
   private[llm] def ownPass(): Unit =
     val token = readAhead
@@ -624,8 +625,8 @@ final class Batch(model: Model):
     val members = alive.filter(_.member).toVector
     val wanting = members.filter(_.wantsMore)
     // a port's member: its token read and told BEFORE its pick is masked; one its port forces tokens for (or offers
-    // choices) takes its own pass of them this time, not a row
-    val own = wanting.filter(_.readFirst())
+    // choices) takes its own pass of them this time when that pays (`readFirst`), not a row
+    val own = wanting.filter(_.readFirst(wanting.length))
     val going = wanting.filterNot(own.contains)
     val nexts: Map[Session, Arr] =
       if going.isEmpty then Map.empty
