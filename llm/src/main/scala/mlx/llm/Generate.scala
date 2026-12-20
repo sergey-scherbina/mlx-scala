@@ -61,6 +61,9 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
   private var last = 0
   // guesses checked: the text so far, the tokens made and not yet given
   private var checking = guesses > 0 && !sampling.penalizes && port == null && !drafting
+  // GUESSES UNDER A PORT (alone): a guess taken where the model's pick is it AND the port allows it there — greedy's
+  // own choice under the mask; a draw, rejection sampling's first try. Not `checking`: the batch knows it as a port
+  private val portGuesses = guesses > 0 && !sampling.penalizes && port != null && !drafting
   private val text = scala.collection.mutable.ArrayBuffer.from(prompt)
   private val ready = scala.collection.mutable.Queue.empty[Int]
   private var guessing = guesses
@@ -93,6 +96,11 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
       token.evalAsync()
       now.evalAsync()
       token
+
+  /** whether the port, as it is now, allows `t` */
+  private def allows(t: Int): Boolean = port.nn.check match
+    case Some(yes) => yes(t)
+    case None => port.nn.allowed.forall(_.contains(t))
 
   /** the logits with what the port does not allow at −∞ (as they are without a port, or when it allows any) */
   private def masked(logits: Arr)(using Scope): Arr =
@@ -326,8 +334,16 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
     ready ++= jump
     jumped += jump.length
     val more = (token +: chosen.getOrElse(Array.empty[Int])) ++ jump
-    y = if before + more.length < maxTokens then step(Scope(carry)(ints(more, 1, more.length))) else null
-    if y != null then fedMore(more)
+    if portGuesses then text ++= more
+    val guess =
+      if !portGuesses || more.length > 1 || before + 2 >= maxTokens then Array.emptyIntArray
+      else if resting > 0 then { resting -= 1; Array.emptyIntArray }
+      else if seenBefore then lookup(math.min(guessing, maxTokens - before - 2))
+      else Array.emptyIntArray
+    if guess.nonEmpty then checked(token, guess)
+    else
+      y = if before + more.length < maxTokens then step(Scope(carry)(ints(more, 1, more.length))) else null
+      if y != null then fedMore(more)
 
   /** tokens made fed to the state: kept (`cache`) when one of them is an anchor */
   private def fedMore(tokens: Array[Int]): Unit =
@@ -445,9 +461,22 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
     val at = st.checkpoint()
     val input = token +: guess
     // the model's pick at each place: greedy's, or a draw (a guess taken when the draw is it — speculative sampling)
-    val picks = Scope(carry)(sampling.picks(model.logitsAll(ints(input, 1, input.length), st)).toInts)
+    val logits = Scope(carry)(model.logitsAll(ints(input, 1, input.length), st))
+    val picks = Scope(carry)(sampling.picks(logits).toInts)
     var a = 0
-    while a < guess.length && guess(a) == picks(a) do a += 1
+    // under a port the pick must be one it allows where it comes: each guess taken is told to it, so its state is
+    // that of the place checked next
+    while a < guess.length && guess(a) == picks(a) && (port == null || allows(picks(a))) do
+      if port != null then port.nn.took(guess(a))
+      a += 1
+    // the pick after them: the model's own when the port allows it, else the masked pick of that row
+    val next: Arr =
+      if port == null || allows(picks(a)) then ints(Array(picks(a)), 1, 1)(using carry)
+      else Scope(carry) {
+        val v = logits.dim(-1)
+        choose(masked(slice(logits, Seq(0, a, 0), Seq(1, a + 1, v)))).eval()
+      }
+    carry.release(logits)
     passes += 1
     guessed += guess.length
     taken += a
@@ -459,7 +488,7 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
       misses = math.min(misses + 1, 6)
       resting = 1 << misses
     else misses = 0
-    y = ints(Array(picks(a)), 1, 1)(using carry)
+    y = next
     fedMore(token +: guess.take(a))
     val out = guess.take(a)
     ready ++= out
