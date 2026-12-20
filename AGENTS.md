@@ -73,4 +73,6 @@ on Native (`withEmbedResources`). Lines of code at most 120 characters.
   (`readFirst`); an OWN pass instead of a row only when it pays — choices, or a forced run at least the round's width
   (an own pass delays every row about one pass, saves this session one a forced token). Alone: its own passes, as
   before. Measured (Qwen3-4B, 3 grammar + 3 plain at once, the machine shared): 12.3–14.2 s → 9.8–11.6 s a lot.
-  Drafts and guesses stay off under a port.
+  GUESSES under a port (alone, ba0d8d5): a guess taken where the model's pick is it and the port allows it there
+  (told to the port as taken); the pick after them its own when allowed, else that row's masked pick (PortGuessSuite:
+  63 of 68 taken in 11 passes, the text of no guesses). The model's MTP drafts stay off under a port.
