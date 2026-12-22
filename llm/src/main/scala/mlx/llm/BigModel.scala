@@ -25,7 +25,7 @@ object BigModel:
     .getOrElse(Path.of(sys.props("user.home"), ".cache", "mlx-scala", "big-model.lock"))
 
   def interactive: Boolean =
-    sys.env.get("MLX_SCALA_BIG_ROLE").orElse(sys.props.get("mlx.scala.big.role")).contains("interactive")
+    sys.props.get("mlx.scala.big.role").orElse(sys.env.get("MLX_SCALA_BIG_ROLE")).contains("interactive")
   private def role: String = if interactive then "interactive" else "batch"
 
   /** the interactive side's heartbeat: a file touched at each request and while one generates */
@@ -58,8 +58,9 @@ object BigModel:
    * 23 GB beside the gateway and the machine swapped into a panic (2026-12-22). A batch process loads only when the
    * machine has room for the weights and MLX_SCALA_BATCH_RESERVE_GB (4) more, and its pressure is not critical; else it
    * waits for room (MLX_SCALA_BIG_WAIT_SECONDS) and is refused, saying why. MLX_SCALA_ROOM_CHECK=off: no check; an
-   * interactive process is never checked. The room is free, speculative and file-backed pages: another process's
-   * mapped weights count as room (the OS gives them up), so this guards against memory taken, not against paging */
+   * interactive process is never checked. The room is free, speculative and file-backed pages, less the weights an
+   * interactive process of another model holds by the lock while it was used lately (`heldByOthers`, the policy of
+   * the lock: the OS would give them up, paging out the model a person waits on; an idle one may be paged) */
   def reserve: Long =
     (sys.env.get("MLX_SCALA_BATCH_RESERVE_GB").orElse(sys.props.get("mlx.scala.batch.reserve.gb"))
       .flatMap(_.toDoubleOption).getOrElse(4.0) * 1e9).toLong
@@ -69,6 +70,16 @@ object BigModel:
     if pressure >= 4 then Some(s"the memory pressure is critical ($pressure)")
     else if room >= 0 && room < need then Some(f"room ${room / 1e9}%.1f GB, needed ${need / 1e9}%.1f GB")
     else None
+
+  /** the weights an INTERACTIVE process of another model holds by the lock (its label a model's directory), bytes: the
+   * OS counts their mapped pages as room, but a batch load that takes it pages the gateway's model out */
+  def heldByOthers(label: String): Long =
+    lines.map(_.split(" ", 3)).filter(p => p.length == 3 && p(1) == "interactive" && p(2) != label)
+      .filter(p => p(0).toLongOption.exists(q => q != pid && alive(q)))
+      .map(p => try bytes(Path.of(p(2))) catch case _: Exception => 0L).sum
+
+  /** room less what is held, not below 0 (-1, not told, stays) */
+  def less(room: Long, held: Long): Long = if room < 0 then room else math.max(0L, room - held)
 
   private def roomChecked: Boolean =
     !interactive && !sys.env.get("MLX_SCALA_ROOM_CHECK").orElse(sys.props.get("mlx.scala.room.check")).contains("off")
@@ -89,7 +100,11 @@ object BigModel:
     val weights = bytes(dir)
     val wait = sys.env.get("MLX_SCALA_BIG_WAIT_SECONDS").flatMap(_.toLongOption).getOrElse(0L)
     if roomChecked then
-      roomFor(label, wait, () => short(mlx.Mlx.memoryRoom, mlx.Mlx.memoryPressure, weights + reserve))
+      roomFor(label, wait, () =>
+        val held = if interactiveLately then heldByOthers(label) else 0L
+        short(less(mlx.Mlx.memoryRoom, held), mlx.Mlx.memoryPressure, weights + reserve).map(w =>
+          if held > 0 then f"$w, the interactive gateway's model of ${held / 1e9}%.1f GB not counted (used lately)"
+          else w))
     if sys.env.get("MLX_SCALA_BIG_LOCK").contains("off") || weights < limit then none
     else
       val until = System.nanoTime() + wait * 1_000_000_000L

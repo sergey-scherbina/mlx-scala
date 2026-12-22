@@ -105,3 +105,27 @@ class BigModelSuite extends munit.FunSuite:
       finally { sys.props.remove("mlx.scala.batch.reserve.gb"); sys.props.remove("mlx.scala.room.check") }
     }
   }
+
+  test("room less held is not below 0; not told stays not told") {
+    assertEquals(BigModel.less(10L, 3L), 7L)
+    assertEquals(BigModel.less(3L, 10L), 0L)
+    assertEquals(BigModel.less(-1L, 10L), -1L)
+  }
+
+  test("the weights of another model a live interactive process holds are not room for a batch load while used") {
+    withDir { dir =>
+      sys.props("okay.big.gb") = "1"                          // the batch model small: no lock of its own
+      val gw = Files.createTempDirectory("gw")
+      val big = java.io.RandomAccessFile(gw.resolve("w.safetensors").toFile, "rw")
+      big.setLength(1_000_000_000_000_000L); big.close()      // a petabyte, sparse
+      Files.writeString(BigModel.lockFile, s"1 interactive $gw\n")  // pid 1 lives
+      assertEquals(BigModel.heldByOthers(gw.toString), 0L, "its own model is shared, not held")
+      assertEquals(BigModel.heldByOthers("other"), 1_000_000_000_000_000L)
+      BigModel.beat()
+      val e = intercept[IllegalStateException](BigModel.acquire(dir, "bench"))
+      assert(e.getMessage.contains("not counted"), e.getMessage)
+      Files.writeString(BigModel.beatFile, (System.currentTimeMillis() - 3600_000L).toString)  // idle an hour
+      BigModel.acquire(dir, "bench").close()
+      Files.delete(BigModel.lockFile)
+    }
+  }
