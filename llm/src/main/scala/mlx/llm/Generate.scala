@@ -14,6 +14,14 @@ final case class Timing(promptTokens: Int, prefillNanos: Long, tokens: Int, deco
   /** the prompt's tokens computed a second (not those a cache gave) */
   def prefillPerSecond: Double = (promptTokens - cachedTokens) / (prefillNanos / 1e9)
   def decodePerSecond: Double = if tokens <= 1 then 0 else (tokens - 1) / (decodeNanos / 1e9)
+  /** the shape before `prefillWorkNanos` (jars built against it construct a Timing so) */
+  def this(promptTokens: Int, prefillNanos: Long, tokens: Int, decodeNanos: Long, cachedTokens: Int) =
+    this(promptTokens, prefillNanos, tokens, decodeNanos, cachedTokens, 0L)
+
+object Timing:
+  /** the shape before `prefillWorkNanos`, for jars built against it */
+  def apply(promptTokens: Int, prefillNanos: Long, tokens: Int, decodeNanos: Long, cachedTokens: Int): Timing =
+    new Timing(promptTokens, prefillNanos, tokens, decodeNanos, cachedTokens, 0L)
 
 /** A GENERATION, a token at a time: the prompt in one pass, then a step a token — each next step built and started
  * on the GPU before the last one's token is read, so the CPU's work overlaps the GPU's. Each token chosen as
