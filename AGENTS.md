@@ -88,3 +88,6 @@ on Native (`withEmbedResources`). Lines of code at most 120 characters.
   (`heldByOthers`): on the 36 GB machine with Qwen4 (22 GB) up and used, a batch load is refused; idle, it may page it.
   The role: the prop mlx.scala.big.role before the env MLX_SCALA_BIG_ROLE (tests set the prop). `Qwen3.load` and
   `Qwen35.load` take the same guards as `Model.load` (benchmarks call them directly: one did, 9.7 GB beside Qwen4).
+- KEPT WARM (2026-12-22): `Model.resident` (the weights but a mixture's mapped experts, plus the hot experts' buffers)
+  and `Model.touch` (a sum each, 64 to an evaluation) read a model's own memory back; `PrefixCache.touch(n)` its
+  newest snapshots, order kept. okay-mlx's idle gateway calls them (TouchSuite).

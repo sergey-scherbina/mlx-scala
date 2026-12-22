@@ -110,6 +110,7 @@ final class Qwen35 private (val config: Qwen35Config, weights: Map[String, Arr],
 
   /** the hot experts a layer now; 0: all of them, mapped */
   override def expertSlots: Int = hotExperts.values.headOption.map(_.slots).getOrElse(0)
+  override def resident: Seq[Arr] = Model.ownWeights(weights) ++ hotExperts.values.flatMap(_.buffers)
 
   /** HOT EXPERTS CHANGED IN PLACE: `slots` a layer (0: all of them, on the mapped file) — the old caches closed, their
    * buffers given back, new ones made empty (filled by the next steps' misses). No reload: the weights stay mapped,

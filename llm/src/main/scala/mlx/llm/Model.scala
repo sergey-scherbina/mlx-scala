@@ -52,9 +52,28 @@ trait Model:
   def reslot(slots: Int): Boolean = false
   /** the hot experts' hits and misses so far (a miss: read from the files) */
   def expertHits: (Long, Long) = (0L, 0L)
+  /** the arrays a pass reads from the model's own memory: its weights but the experts of a mixture (mapped, read from
+   * the files as picked: the system gives their pages up for free), and the hot experts' buffers — what
+   * `Model.touch` reads back to keep an idle model warm */
+  def resident: Seq[Arr] = Seq.empty
   def close(): Unit
 
 object Model:
+  /** every array read once (a sum each, 64 to an evaluation): what the system paged out while idle comes back now,
+   * not in the next request. All resident: milliseconds (a read of memory). On the MLX thread */
+  def touch(arrays: Seq[Arr]): Unit =
+    arrays.grouped(64).foreach { g =>
+      val s = new Scope
+      try
+        given Scope = s
+        Mlx.evalAll(g.map(a => Mlx.sum(Mlx.reshape(a, a.shape.product), 0)))
+      finally s.close()
+    }
+
+  /** the weights of a model but a mixture's experts (`.mlp.switch_mlp.`: mapped, read from the files as picked) */
+  def ownWeights(weights: Map[String, Arr]): Seq[Arr] =
+    weights.collect { case (k, a) if !k.contains(".mlp.switch_mlp.") => a }.toSeq
+
   /** what a model keeps between calls: caches */
   trait State:
     def close(): Unit

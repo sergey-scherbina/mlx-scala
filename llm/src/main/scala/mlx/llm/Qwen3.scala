@@ -341,6 +341,7 @@ object KvCache:
  * weights; the embedding is the output layer too (tied) */
 final class Qwen3 private (val config: Qwen3Config, weights: Map[String, Arr], own: Scope) extends Adaptable:
   import config.*
+  override def resident: Seq[Arr] = Model.ownWeights(weights)
   private def w(name: String): Arr = weights.getOrElse(name, sys.error(s"no weight $name"))
   private def lin(prefix: String) =
     QLinear(w(s"$prefix.weight"), w(s"$prefix.scales"), w(s"$prefix.biases"), groupSize, bits)

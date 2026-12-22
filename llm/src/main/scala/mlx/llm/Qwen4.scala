@@ -335,6 +335,7 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
 
   /** the hot experts a layer now; 0: all of them, mapped */
   override def expertSlots: Int = hotExperts.values.headOption.map(_.slots).getOrElse(0)
+  override def resident: Seq[Arr] = Model.ownWeights(weights) ++ hotExperts.values.flatMap(_.buffers)
   override def expertHits: (Long, Long) =
     (hotExperts.values.map(_.hits).sum, hotExperts.values.map(_.misses).sum)
 

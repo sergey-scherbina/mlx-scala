@@ -1,5 +1,6 @@
 package mlx.llm
 
+import mlx.Scope
 import scala.collection.mutable
 
 /** PROMPTS' PREFIXES KEPT: a model's state snapshot after a prompt's first n tokens, so a prompt beginning with them is
@@ -67,6 +68,19 @@ final class PrefixCache(var budget: Long = 4L << 30, val store: PrefixStore | Nu
     val before = bytes
     while bytes > budget && entries.size > 1 do evict()
     before - bytes
+
+  /** the `n` most recently used snapshots read once (`Model.touch`), their order kept: an agent's next turn finds
+   * its prefix in memory, not paged out while idle. How many. On the MLX thread */
+  def touch(n: Int): Int =
+    val newest = entries.takeRight(n).toVector
+    newest.foreach { e =>
+      val s = new Scope
+      try
+        given Scope = s
+        Model.touch(e.snapshot.tensors.map(_._2))
+      finally s.close()
+    }
+    newest.size
 
   /** the prefix kept for `prompt`: with `atOrPast`, the smallest snapshot at or past its end whose tokens begin the
    * same (the caller cuts it back - the read depth of `ContextLogSuite.depthFor`), else the longest shorter one. Its
