@@ -638,9 +638,14 @@ object Qwen3:
     def after(layer: Int, h: Arr)(using Scope): Arr
   private final case class Offsets(at: Vector[Int]) extends Model.Checkpoint:
     def close(): Unit = ()
-  /** the model in a directory: config.json and its .safetensors shards — read, or mapped (`SafeTensors`) */
+  /** the model in a directory: config.json and its .safetensors shards — read, or mapped (`SafeTensors`); under the
+   * machine's guards as `Model.load` (`BigModel`: a batch process's room, the big-model lock; MLX's cache bounded) —
+   * a benchmark calling this directly skipped them (2026-12-22: 9.7 GB beside the gateway's Qwen4) */
   def load(dir: Path, mapped: Boolean = SafeTensors.mappedByDefault,
       inPlace: Boolean = SafeTensors.alignInPlace): Qwen3 =
+    BigModel.loading(dir, dir.toString) { Mlx.init(); Mlx.defaultCacheLimit(); loadBare(dir, mapped, inPlace) }
+
+  private[llm] def loadBare(dir: Path, mapped: Boolean, inPlace: Boolean): Qwen3 =
     Mlx.init()
     val config = Qwen3Config(Json.fromText(Files.readString(dir.resolve("config.json"))))
     val own = new Scope

@@ -772,8 +772,14 @@ object Qwen35:
    * tower's; the multi-token predictor's from its pack, `Mtp`, when there is one) */
   /** `expertSlots` > 0, fewer than its experts: a mixture of experts' hot ones alone in memory, that many a layer
    * (`ExpertCache`), the rest read from the files as picked */
+  /** under the machine's guards as `Model.load` (`BigModel`; MLX's cache bounded) */
   def load(dir: Path, mapped: Boolean = SafeTensors.mappedByDefault,
       inPlace: Boolean = SafeTensors.alignInPlace, expertSlots: Int = 0, mtp: Boolean = true): Qwen35 =
+    BigModel.loading(dir, dir.toString) {
+      Mlx.init(); Mlx.defaultCacheLimit(); loadBare(dir, mapped, inPlace, expertSlots, mtp)
+    }
+
+  private[llm] def loadBare(dir: Path, mapped: Boolean, inPlace: Boolean, expertSlots: Int, mtp: Boolean): Qwen35 =
     Mlx.init()
     val base = Qwen35Config(Json.fromText(Files.readString(dir.resolve("config.json"))))
     val own = new Scope
