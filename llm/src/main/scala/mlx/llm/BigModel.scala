@@ -54,11 +54,44 @@ object BigModel:
     Files.list(dir).toArray.map(_.asInstanceOf[Path]).filter(_.toString.endsWith(".safetensors"))
       .map(p => Files.size(p.toRealPath())).sum
 
+  /** ROOM BEFORE A BATCH LOAD, of any size: a small model is no business of the lock, yet its benchmark took
+   * 23 GB beside the gateway and the machine swapped into a panic (2026-12-22). A batch process loads only when the
+   * machine has room for the weights and MLX_SCALA_BATCH_RESERVE_GB (4) more, and its pressure is not critical; else it
+   * waits for room (MLX_SCALA_BIG_WAIT_SECONDS) and is refused, saying why. MLX_SCALA_ROOM_CHECK=off: no check; an
+   * interactive process is never checked. The room is free, speculative and file-backed pages: another process's
+   * mapped weights count as room (the OS gives them up), so this guards against memory taken, not against paging */
+  def reserve: Long =
+    (sys.env.get("MLX_SCALA_BATCH_RESERVE_GB").orElse(sys.props.get("mlx.scala.batch.reserve.gb"))
+      .flatMap(_.toDoubleOption).getOrElse(4.0) * 1e9).toLong
+
+  /** why `room` bytes at `pressure` are short of `need`, if they are (-1: not told, not short) */
+  def short(room: Long, pressure: Int, need: Long): Option[String] =
+    if pressure >= 4 then Some(s"the memory pressure is critical ($pressure)")
+    else if room >= 0 && room < need then Some(f"room ${room / 1e9}%.1f GB, needed ${need / 1e9}%.1f GB")
+    else None
+
+  private def roomChecked: Boolean =
+    !interactive && !sys.env.get("MLX_SCALA_ROOM_CHECK").orElse(sys.props.get("mlx.scala.room.check")).contains("off")
+
+  /** a batch process waits for room (up to `wait` s), else refused */
+  private def roomFor(label: String, wait: Long, now: () => Option[String]): Unit =
+    val until = System.nanoTime() + wait * 1_000_000_000L
+    var why = now()
+    while why.nonEmpty && System.nanoTime() < until do { Thread.sleep(2000); why = now() }
+    why.foreach { w =>
+      throw IllegalStateException(s"no room for $label on this machine: $w (the weights and " +
+        s"MLX_SCALA_BATCH_RESERVE_GB=${reserve / 1e9} GB; MLX_SCALA_BIG_WAIT_SECONDS=n waits, " +
+        "MLX_SCALA_ROOM_CHECK=off ignores)")
+    }
+
   /** the lock for the model of `dir` (`label`: what to say to the one refused), none held if it is small */
   def acquire(dir: Path, label: String): Hold =
-    if sys.env.get("MLX_SCALA_BIG_LOCK").contains("off") || bytes(dir) < limit then none
+    val weights = bytes(dir)
+    val wait = sys.env.get("MLX_SCALA_BIG_WAIT_SECONDS").flatMap(_.toLongOption).getOrElse(0L)
+    if roomChecked then
+      roomFor(label, wait, () => short(mlx.Mlx.memoryRoom, mlx.Mlx.memoryPressure, weights + reserve))
+    if sys.env.get("MLX_SCALA_BIG_LOCK").contains("off") || weights < limit then none
     else
-      val wait = sys.env.get("MLX_SCALA_BIG_WAIT_SECONDS").flatMap(_.toLongOption).getOrElse(0L)
       val until = System.nanoTime() + wait * 1_000_000_000L
       var got = tryTake(label)
       if got.isEmpty && interactive then got = preempt(label)

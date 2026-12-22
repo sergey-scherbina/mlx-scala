@@ -85,3 +85,23 @@ class BigModelSuite extends munit.FunSuite:
 
     }
   }
+
+  test("room: short when under the need or the pressure critical; not told is not short") {
+    assert(BigModel.short(10L, 1, 5L).isEmpty)
+    assert(BigModel.short(4L, 1, 5L).exists(_.contains("needed")))
+    assert(BigModel.short(10L, 4, 5L).exists(_.contains("critical")))
+    assert(BigModel.short(-1L, -1, 5L).isEmpty)
+  }
+
+  test("a batch process with no room for a model, of any size, is refused saying why; with the check off it loads") {
+    withDir { dir =>
+      sys.props("okay.big.gb") = "1"                         // small: no lock
+      sys.props("mlx.scala.batch.reserve.gb") = "1000000"     // a petabyte more: no machine has it
+      try
+        val e = intercept[IllegalStateException](BigModel.acquire(dir, "bench"))
+        assert(e.getMessage.contains("no room for bench"), e.getMessage)
+        sys.props("mlx.scala.room.check") = "off"
+        BigModel.acquire(dir, "bench").close()
+      finally { sys.props.remove("mlx.scala.batch.reserve.gb"); sys.props.remove("mlx.scala.room.check") }
+    }
+  }
