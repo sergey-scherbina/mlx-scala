@@ -7,8 +7,11 @@ import scala.collection.mutable
  * Snapshots are taken at marks (`Chat.marks`: where messages begin), not anywhere: a linear layer's recurrent state
  * (Qwen3.5, Qwen3.6) cannot be cut back to a shorter prefix, so a prefix is reused whole or not at all. The least
  * recently used go first when the snapshots hold more than `budget` bytes. With a `store`, kept on disk too: a prefix
- * longer than any in memory is loaded from there */
-final class PrefixCache(var budget: Long = 4L << 30, val store: PrefixStore | Null = null):
+ * longer than any in memory is loaded from there. SPILLED, NOT LOST (`spill`, with a store): a snapshot the budget
+ * pushes out is written to the store as it goes — an agent's own tool calling the same gateway (the weft loop's
+ * 4k-token prompts) pushed the agent's conversation out between two of its turns, the next turn computed 1–3k tokens
+ * again; on disk its KV blocks are written once (content addressed), a turn adds its own */
+final class PrefixCache(var budget: Long = 4L << 30, val store: PrefixStore | Null = null, var spill: Boolean = true):
   private final class Entry(val tokens: Array[Int], val snapshot: Model.Snapshot)
   private val entries = mutable.ArrayBuffer.empty[Entry]     // the most recently used last
 
@@ -43,11 +46,26 @@ final class PrefixCache(var budget: Long = 4L << 30, val store: PrefixStore | Nu
     count = entries.size
     e.snapshot.close()
 
+  /** the least recently used pushed out by the budget: on disk first (`spill`) */
+  private def evict(): Unit =
+    if spill && store != null then
+      val e = entries(0)
+      try
+        val n = store.nn.size
+        store.nn.save(e.tokens, e.snapshot)
+        if store.nn.size > n then spilledCount += 1
+      catch case t: Throwable => System.err.println(s"prefix cache: ${e.tokens.length} tokens not spilled ($t)")
+    drop(0)
+
+  /** how many snapshots the budget pushed out were written to the store */
+  @volatile private var spilledCount = 0
+  def spilled: Int = spilledCount
+
   /** the budget smaller (another gateway on the machine needs the memory): the least recently used dropped NOW, not
    * at the next add. The bytes given back */
   def trim(): Long =
     val before = bytes
-    while bytes > budget && entries.size > 1 do drop(0)
+    while bytes > budget && entries.size > 1 do evict()
     before - bytes
 
   /** the prefix kept for `prompt`: with `atOrPast`, the smallest snapshot at or past its end whose tokens begin the
@@ -97,7 +115,7 @@ final class PrefixCache(var budget: Long = 4L << 30, val store: PrefixStore | Nu
       case -1 =>
       case i => drop(i)
     put(Entry(tokens, snapshot))
-    while bytes > budget && entries.size > 1 do drop(0)
+    while bytes > budget && entries.size > 1 do evict()
 
   /** EVERY SNAPSHOT IN MEMORY, written to the store (those on disk already are skipped), the least recently used first so
    * the most recent are the newest files when the store's budget drops the oldest: called before the model is closed

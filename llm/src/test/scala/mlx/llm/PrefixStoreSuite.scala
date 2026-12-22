@@ -137,3 +137,46 @@ class PrefixStoreSharedSuite extends munit.FunSuite:
     assertEquals(store.load(prompt, 1100), None)   // gone: no exception
     assertEquals(PrefixStore.stat(a), None)
   }
+
+/** SPILLED, NOT LOST: a conversation pushed out of memory by another's prompts (the budget) is written to disk as it
+ * goes, its next turn read from past the system part; without `spill` from the system part alone (its first mark,
+ * durable at once) */
+class PrefixSpillSuite extends munit.FunSuite:
+  override val munitTimeout = scala.concurrent.duration.Duration(10, "min")
+  private def msg(role: String, text: String) = Json.obj("role" -> Json.Str(role), "content" -> Json.Str(text))
+
+  test("spill: the turn after another's prompts begins past the system part"):
+    val repo = "mlx-community/Qwen3-4B-4bit"
+    val dir = Models.snapshot(repo)
+    assume(dir.isDefined, s"$repo is not in the HuggingFace cache")
+    val chat = Chat.load(dir.get)
+    val model = Model.load(dir.get)
+    val off = Map("enable_thinking" -> false)
+    def run(cache: PrefixCache, prompt: Array[Int]) =
+      val s = Session(model, prompt, 8, chat.stops, cache, chat.marks(prompt), anchors = chat.anchors)
+      val out = Iterator.continually(s.next()).takeWhile(_.isDefined).flatten.toVector
+      val t = s.timing
+      s.close()
+      (chat.tokenizer.decode(out), t)
+    val system = msg("system", "You are a terse assistant who answers in one short sentence. " * 120)
+    val other = msg("system", "You are a careful reviewer who lists the problems you see. " * 120)
+    val q1 = msg("user", "What is the capital of Japan? " + "Answer after thinking it over. " * 60)
+    def turns(spill: Boolean): (Int, Int, Int) =
+      val root = java.nio.file.Files.createTempDirectory("prefixes")
+      val cache = PrefixCache(budget = 1L, store = PrefixStore.forModel(root, dir.get, model), spill = spill)
+      val p1 = chat.prompt(Seq(system, q1), Nil, off)
+      val (a1, _) = run(cache, p1)
+      run(cache, chat.prompt(Seq(other, msg("user", "Review: x = x + 1")), Nil, off))
+      val p2 = chat.prompt(Seq(system, q1, msg("assistant", a1), msg("user", "And of France?")), Nil, off)
+      val (_, t2) = run(cache, p2)
+      val firstMark = chat.marks(p1).head
+      val spilled = cache.spilled
+      cache.clear()
+      (t2.cachedTokens, firstMark, spilled)
+    val (withSpill, firstMark, spilled) = turns(spill = true)
+    val (without, _, _) = turns(spill = false)
+    println(s"spill: next turn $withSpill cached (system part $firstMark), without $without; $spilled spilled")
+    assert(spilled >= 1, "nothing spilled")
+    assert(withSpill > firstMark + 100, s"$withSpill cached, the system part is $firstMark")
+    assertEquals(without, firstMark)
+    model.close()
