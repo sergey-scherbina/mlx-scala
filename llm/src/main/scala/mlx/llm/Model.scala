@@ -110,6 +110,8 @@ object Model:
     BigModel.loading(dir, dir.toString)(loadUnlocked(dir, mapped, inPlace, expertSlots, mtp))
 
   private def loadUnlocked(dir: Path, mapped: Boolean, inPlace: Boolean, expertSlots: Int, mtp: Boolean): Model =
+    Mlx.init()
+    Mlx.defaultCacheLimit()   // freed buffers bounded, whatever the model (a process's own limit stays)
     modelType(dir).getOrElse(sys.error(s"no config.json in $dir")) match
       case "qwen3" => Qwen3.load(dir, mapped, inPlace)
       case "qwen3_5" | "qwen3_5_moe" => Qwen35.load(dir, mapped, inPlace, expertSlots, mtp)

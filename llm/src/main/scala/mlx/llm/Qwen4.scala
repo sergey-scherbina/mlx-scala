@@ -1187,8 +1187,8 @@ object Qwen4Load:
     Mlx.init()
     // MLX keeps freed buffers for reuse: after a long prompt 7 GB of them beside the 20 GB of weights made a step 5×
     // slower (the weights paged out). A small limit: prefill 380 tok/s, decode 34 tok/s at 12k tokens (SPRINT.md).
-    // MLX_SCALA_CACHE_GB changes it
-    Mlx.setCacheLimit((sys.env.get("MLX_SCALA_CACHE_GB").map(_.toDouble).getOrElse(1.0) * 1e9).toLong)
+    // MLX_SCALA_CACHE_GB changes it; a limit the process set itself stays (`Mlx.defaultCacheLimit`)
+    Mlx.defaultCacheLimit()
     val config = Qwen4Config(Json.fromText(Files.readString(dir.resolve("config.json"))))
     val own = new Scope
     given Scope = own

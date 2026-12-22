@@ -303,7 +303,16 @@ object Mlx:
   def cacheMemory: Long = Okm.cacheMemory()
   /** the most MLX keeps for reuse: beyond it a freed buffer is given back (MLX's default: its memory limit — a long
    * prompt's buffers kept whole, gigabytes, after it); the old limit back */
-  def setCacheLimit(bytes: Long): Long = Okm.setCacheLimit(bytes)
+  def setCacheLimit(bytes: Long): Long =
+    cacheLimitSet = true
+    Okm.setCacheLimit(bytes)
+  @volatile private var cacheLimitSet = false
+  /** A MODEL LOAD'S CACHE LIMIT unless the process set its own: MLX_SCALA_CACHE_GB, else 1 GB. MLX's default (its memory
+   * limit, tens of GB) let a benchmark of thousands of prompts on a 0.6B model hold 23 GB of freed buffers beside the
+   * gateway's Qwen4 (2026-12-21) — no big-model lock saw it, its weights were small */
+  def defaultCacheLimit(): Unit =
+    if !cacheLimitSet then
+      val _ = Okm.setCacheLimit((sys.env.get("MLX_SCALA_CACHE_GB").flatMap(_.toDoubleOption).getOrElse(1.0) * 1e9).toLong)
   def peakMemory: Long = Okm.peakMemory()
   /** the wired limit (Metal residency budget): the total GPU memory the kernel keeps resident. Set 0 to disable (the
    * kernel pages buffers in and out as needed — stable speed, but system GPU memory grows); set a byte value to cap

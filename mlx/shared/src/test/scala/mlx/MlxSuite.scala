@@ -97,3 +97,9 @@ class MlxSuite extends munit.FunSuite:
     assertEquals(Mlx.setCacheLimit(before), 0L) // the old limit back, this one's told
     Mlx.clearCache()
     assertEquals(Mlx.cacheMemory, 0L)
+
+  test("a model load's default cache limit leaves a limit the process set itself"):
+    Mlx.init()
+    Mlx.setCacheLimit(300_000_000L)
+    Mlx.defaultCacheLimit()
+    assertEquals(Mlx.setCacheLimit(400_000_000L), 300_000_000L)

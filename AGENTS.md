@@ -76,3 +76,7 @@ on Native (`withEmbedResources`). Lines of code at most 120 characters.
   GUESSES under a port (alone, ba0d8d5): a guess taken where the model's pick is it and the port allows it there
   (told to the port as taken); the pick after them its own when allowed, else that row's masked pick (PortGuessSuite:
   63 of 68 taken in 11 passes, the text of no guesses). The model's MTP drafts stay off under a port.
+- CACHE LIMIT BY DEFAULT (2026-12-21): `Model.load` (any model) sets MLX's cache limit to MLX_SCALA_CACHE_GB (1 GB) unless
+  the process set its own (`Mlx.setCacheLimit`, remembered; `Mlx.defaultCacheLimit`). MLX's own default is its memory limit:
+  an okay-desk benchmark (SocketTransfer, thousands of prompts on Qwen3-0.6B/1.7B) held 23 GB of freed buffers beside the
+  gateway's Qwen4 — the big-model lock never saw it (it counts weights, 8 GB, and these were small).
