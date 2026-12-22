@@ -4,8 +4,13 @@ import mlx.*
 import mlx.Mlx.*
 
 /** what a generation measured: the prompt's tokens and the time to the first new one (the prefill), the tokens
- * made after it and their time (the decode) */
-final case class Timing(promptTokens: Int, prefillNanos: Long, tokens: Int, decodeNanos: Long, cachedTokens: Int = 0):
+ * made after it and their time (the decode). `prefillWorkNanos`: of the time to the first token, what this session's
+ * own prompt chunks took (the rest is waiting: other sessions' work on the same thread, a queue before it); 0 when
+ * not measured */
+final case class Timing(promptTokens: Int, prefillNanos: Long, tokens: Int, decodeNanos: Long, cachedTokens: Int = 0,
+    prefillWorkNanos: Long = 0):
+  /** the time to the first token that was not this session's own prompt work */
+  def waitNanos: Long = math.max(0L, prefillNanos - prefillWorkNanos)
   /** the prompt's tokens computed a second (not those a cache gave) */
   def prefillPerSecond: Double = (promptTokens - cachedTokens) / (prefillNanos / 1e9)
   def decodePerSecond: Double = if tokens <= 1 then 0 else (tokens - 1) / (decodeNanos / 1e9)
@@ -197,6 +202,14 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
   def prefillStep(chunk: Int = Session.chunk): Boolean =
     if started || finished then false
     else
+      val began = System.nanoTime()
+      try prefillChunk(chunk)
+      finally workNanos += System.nanoTime() - began
+
+  // the time this session's own prompt chunks took (`Timing.prefillWorkNanos`)
+  private var workNanos = 0L
+
+  private def prefillChunk(chunk: Int): Boolean =
       if at < 0 then
         sampling.seed.foreach(Mlx.randomSeed)
         val reused = if cache == null then None else cache.nn.lookup(prompt, atOrPast = model.canTruncate)
@@ -592,7 +605,8 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
   /** whether it ended at a stop token (else: at `maxTokens`) */
   def endedByStop: Boolean = stopped
   def timing: Timing =
-    Timing(prompt.length, firstAt - t0, made, (if endAt == 0 then System.nanoTime() else endAt) - firstAt, cached)
+    Timing(prompt.length, firstAt - t0, made, (if endAt == 0 then System.nanoTime() else endAt) - firstAt, cached,
+      workNanos)
   def close(): Unit =
     if endAt == 0 then endAt = System.nanoTime()
     finished = true

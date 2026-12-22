@@ -60,3 +60,23 @@ class AdoptSuite extends munit.FunSuite:
         s"adopted run agrees $agreeSame with chunk 32: $got against $wantChunked")
     finally Session.relookEvery = before
     model.close()
+
+  test("mlx-community/Qwen3-4B-4bit: the time to the first token is the session's own prompt work and the waiting"):
+    val dir = Models.snapshot("mlx-community/Qwen3-4B-4bit")
+    assume(dir.isDefined, "mlx-community/Qwen3-4B-4bit is not in the HuggingFace cache")
+    val chat = Chat.load(dir.get)
+    val model = Model.load(dir.get, mapped = true)
+    val prompt = chat.prompt(Vector(Json.obj("role" -> Json.Str("user"),
+      "content" -> Json.Str((1 to 60).map(i => s"Fact $i: the sky is blue.").mkString(" ")))), Nil,
+      Map("enable_thinking" -> false))
+    val s = Session(model, prompt, 4, chat.stops)
+    // made, then left waiting (another session's turn on the thread), then fed in chunks
+    Thread.sleep(400)
+    while s.prefillStep(64) do ()
+    Iterator.continually(s.next()).takeWhile(_.isDefined).foreach(_ => ())
+    val t = s.timing
+    s.close()
+    model.close()
+    assert(t.prefillWorkNanos > 0, t.toString)
+    assert(t.prefillWorkNanos <= t.prefillNanos, t.toString)
+    assert(t.waitNanos >= 400L * 1000000, s"waited ${t.waitNanos / 1000000} ms: $t")
