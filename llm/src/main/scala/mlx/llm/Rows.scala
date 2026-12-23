@@ -38,6 +38,28 @@ object Rows:
       require(r > 0, "short read")
       pos += r
 
+  /** reads at once (MLX_SCALA_PLE_THREADS, 32; 1: one after another). A row off the disk is ~0.1 ms of waiting, and a
+   * token of Qwen4 asks for 16 rows of three parts: one after another 5.2 ms a token, four fifths of a prompt's time on
+   * an M4 Max, the GPU idle; the SSD serves 32 at once at 5-7 µs each */
+  val threads: Int = sys.env.get("MLX_SCALA_PLE_THREADS").flatMap(_.toIntOption).getOrElse(32).max(1)
+  private lazy val pool = java.util.concurrent.Executors.newFixedThreadPool(threads - 1, { (r: Runnable) =>
+    val t = Thread(r, "table-rows")
+    t.setDaemon(true)
+    t
+  })
+
+  /** `f` of each of 0 until n, `threads` at a time, the caller's among them; all done when it returns. The first
+   * failure is thrown */
+  def each(n: Int)(f: Int => Unit): Unit =
+    val next = java.util.concurrent.atomic.AtomicInteger(0)
+    val work: Runnable = () =>
+      var i = next.getAndIncrement()
+      while i < n do { f(i); i = next.getAndIncrement() }
+    val others = Vector.fill(math.min(threads, n) - 1)(pool.submit(work))
+    try work.run()
+    finally next.set(n)   // a failure here: the others stop at their next one
+    others.foreach(o => try o.get() catch case e: java.util.concurrent.ExecutionException => throw e.getCause)
+
   /** rows kept in memory (MLX_SCALA_PLE_ROWS a layer, default 8192; 0: none) — HOT ROWS: an n-gram bucket a text
    * repeats (its common words, its code's keywords) is read once, not again every token */
   val cacheRows: Int = sys.env.get("MLX_SCALA_PLE_ROWS").flatMap(_.toIntOption).getOrElse(8192)

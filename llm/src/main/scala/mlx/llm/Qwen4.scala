@@ -530,27 +530,32 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
       Rows.read(t.path, t.offset + row * bytes, bytes)
 
     /** the rows [m] of the table as [m, rowWidth] bf16 — ONLY those rows read from the file (a mapped array would
-     * be read whole: 100 MB a shard), 4-bit affine dequantized on the host: q · scale + bias a group of `tg` */
+     * be read whole: 100 MB a shard), those not kept in memory read many at once (`Rows.each`); 4-bit affine
+     * dequantized on the host: q · scale + bias a group of `tg` */
     private def lookup(rows: Array[Long])(using Scope): Arr =
       val out = Array.ofDim[Float](rows.length * rowWidth)
-      val groups = rowWidth / tg
-      for (r, j) <- rows.zipWithIndex do
-        val kept = rowCache.get(r)
-        if kept != null then System.arraycopy(kept, 0, out, j * rowWidth, rowWidth)
-        else
-          val (wt, sc, bi) = tables((r / shardRows).toInt)
-          val local = r % shardRows
-          val words = read(wt, local, rowWidth / 8 * 4).asIntBuffer
-          val scales = read(sc, local, groups * 2).asShortBuffer
-          val biases = read(bi, local, groups * 2).asShortBuffer
-          for k <- 0 until rowWidth do
-            val q = (words.get(k / 8) >>> (4 * (k % 8))) & 0xF
-            val g = k / tg
-            val scale = java.lang.Float.intBitsToFloat(scales.get(g) << 16)
-            val bias = java.lang.Float.intBitsToFloat(biases.get(g) << 16)
-            out(j * rowWidth + k) = q * scale + bias
-          rowCache.put(r, java.util.Arrays.copyOfRange(out, j * rowWidth, (j + 1) * rowWidth))
+      val distinct = rows.distinct
+      val values = distinct.map(rowCache.get)
+      val missing = distinct.indices.filter(values(_) == null).toArray
+      Rows.each(missing.length)(m => values(missing(m)) = row(distinct(missing(m))))
+      missing.foreach(m => rowCache.put(distinct(m), values(m).nn))
+      val at = distinct.iterator.zip(values.iterator).toMap
+      for (r, j) <- rows.zipWithIndex do System.arraycopy(at(r).nn, 0, out, j * rowWidth, rowWidth)
       astype(floats(out, rows.length, rowWidth), Dtype.BFloat16)
+
+    /** a row off the disk, dequantized */
+    private def row(r: Long): Array[Float] =
+      val groups = rowWidth / tg
+      val (wt, sc, bi) = tables((r / shardRows).toInt)
+      val local = r % shardRows
+      val words = read(wt, local, rowWidth / 8 * 4).asIntBuffer
+      val scales = read(sc, local, groups * 2).asShortBuffer
+      val biases = read(bi, local, groups * 2).asShortBuffer
+      Array.tabulate(rowWidth) { k =>
+        val q = (words.get(k / 8) >>> (4 * (k % 8))) & 0xF
+        val g = k / tg
+        q * java.lang.Float.intBitsToFloat(scales.get(g) << 16) + java.lang.Float.intBitsToFloat(biases.get(g) << 16)
+      }
 
     def apply(x: Arr, ids: Array[Int], st: PleState)(using Scope): Arr =
       val n = x.dim(1)

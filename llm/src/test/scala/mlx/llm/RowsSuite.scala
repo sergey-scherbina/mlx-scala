@@ -14,6 +14,16 @@ class RowsSuite extends munit.FunSuite:
     intercept[Exception](Rows.read(f, 9900, 500))
     Files.delete(f)
 
+  test("Rows.each: every one done once when it returns, many at once; a failure is thrown"):
+    for n <- Seq(0, 1, 16, 1000) do
+      val done = java.util.concurrent.atomic.AtomicIntegerArray(n)
+      Rows.each(n)(i => done.incrementAndGet(i))
+      assertEquals((0 until n).count(done.get(_) == 1), n)
+    if Rows.threads > 1 then
+      val both = java.util.concurrent.CountDownLatch(2) // one after another would wait for ever
+      Rows.each(2) { _ => both.countDown(); assert(both.await(10, java.util.concurrent.TimeUnit.SECONDS)) }
+    intercept[IllegalStateException](Rows.each(100)(i => if i == 57 then throw IllegalStateException("no row")))
+
   test("RowCache: the most recently used rows stay, the eldest goes, hits and misses are counted"):
     val c = RowCache(2)
     assertEquals(c.get(1L), null)
