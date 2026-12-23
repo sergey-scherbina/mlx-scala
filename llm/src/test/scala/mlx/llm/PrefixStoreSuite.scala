@@ -180,3 +180,40 @@ class PrefixSpillSuite extends munit.FunSuite:
     assert(withSpill > firstMark + 100, s"$withSpill cached, the system part is $firstMark")
     assertEquals(without, firstMark)
     model.close()
+
+/** A SHORT HEAD ASKED FOR AGAIN is on disk: pushed out of memory by the budget it is read from there; one computed
+ * once is not written */
+class ShortHeadSuite extends munit.FunSuite:
+  override val munitTimeout = scala.concurrent.duration.Duration(10, "min")
+  private def msg(role: String, text: String) = Json.obj("role" -> Json.Str(role), "content" -> Json.Str(text))
+
+  // attention alone, and a hybrid whose state is written whole
+  for repo <- Seq("mlx-community/Qwen3-0.6B-4bit", "mlx-community/Qwen3.5-0.8B-MLX-4bit") do
+    test(s"computed twice, then read from disk: $repo"):
+      val dir = Models.snapshot(repo)
+      assume(dir.isDefined, s"$repo is not in the HuggingFace cache")
+      val chat = Chat.load(dir.get)
+      val model = Model.load(dir.get)
+      val root = java.nio.file.Files.createTempDirectory("prefixes")
+      val store = PrefixStore.forModel(root, dir.get, model)
+      val cache = PrefixCache(budget = 1L, store = store)
+      def run(system: String, user: String, cache: PrefixCache | Null = cache): (String, Int, Int) =
+        val p = chat.prompt(Seq(msg("system", system), msg("user", user)), Nil, Map("enable_thinking" -> false))
+        val s = Session(model, p, 8, chat.stops, cache, chat.marks(p), anchors = chat.anchors)
+        val out = Iterator.continually(s.next()).takeWhile(_.isDefined).flatten.toVector
+        val cached = s.timing.cachedTokens
+        s.close()
+        (chat.tokenizer.decode(out), cached, chat.marks(p).head)
+      val head = "You answer with one word and nothing else. " * 10
+      val other = "You say what is wrong with a text, briefly. " * 10
+      assertEquals(run(head, "The capital of Japan?")._2, 0)
+      assertEquals(run(other, "x = x + 1")._2, 0)
+      assertEquals(store.size, 0, "a head computed once was written")
+      assertEquals(run(head, "The capital of France?")._2, 0)   // lost by memory, computed again: written now
+      assertEquals(store.size, 1)
+      run(other, "y = y - 1")
+      val (text, cached, mark) = run(head, "The capital of Italy?")
+      assertEquals(cached, mark)
+      assertEquals(text, run(head, "The capital of Italy?", null)._1)
+      cache.clear()
+      model.close()

@@ -11,8 +11,8 @@ import mlx.Mlx.*
  * same positions once, however many prefixes share them), a manifest naming its table; any other snapshot is written
  * whole as .safetensors with the prefix's tokens in the metadata (the earlier format, read still). The index is the
  * files' headers and manifests, read at start (no tensor loaded); a snapshot is loaded when a prompt wants it, its
- * blocks shared with every snapshot loaded before. Prefixes shorter than `minTokens` are not written (computing them
- * is cheaper than reading); the oldest go when the store holds more than `budget` bytes. The blocks no manifest names
+ * blocks shared with every snapshot loaded before. Prefixes shorter than `minTokens` are not written, but a head
+ * computed twice (`PrefixCache.add`); the oldest go when the store holds more than `budget` bytes. The blocks no manifest names
  * are swept (mark and sweep: the manifests are the truth), deleted after a grace period. */
 final class PrefixStore(val dir: Path, model: Model, val budget: Long = 4L << 30, val minTokens: Int = 1024):
   import PrefixStore.*
@@ -142,9 +142,10 @@ final class PrefixStore(val dir: Path, model: Model, val budget: Long = 4L << 30
           None
     }
 
-  /** a prefix written, unless short or there already */
-  def save(tokens: Array[Int], snapshot: Model.Snapshot): Unit =
-    if tokens.length >= minTokens && !index.exists(_.tokens.sameElements(tokens)) then
+  /** a prefix written, unless there already or short; `short`: a short one too (`PrefixCache.add`: it was asked for
+   * again) */
+  def save(tokens: Array[Int], snapshot: Model.Snapshot, short: Boolean = false): Unit =
+    if (short || tokens.length >= minTokens) && !index.exists(_.tokens.sameElements(tokens)) then
       KvCache.tableOf(snapshot) match
         case Some((offset, groups)) => saveBlocks(tokens, offset, groups)
         case None => saveDense(tokens, snapshot)

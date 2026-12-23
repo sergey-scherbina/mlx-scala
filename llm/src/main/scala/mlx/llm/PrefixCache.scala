@@ -119,10 +119,24 @@ final class PrefixCache(var budget: Long = 4L << 30, val store: PrefixStore | Nu
 
   /** a prefix's snapshot kept (the cache owns it now); written to the store too when `durable` — a prompt's first
    * mark (the system prompt and the tools, the same across conversations and restarts), not each turn's (a long
-   * conversation would write hundreds of megabytes a turn) */
+   * conversation would write hundreds of megabytes a turn). A SHORT one is written when it is computed the second
+   * time: it was asked for again and memory had lost it. A gateway's own questions to its model (which calculator,
+   * is that all: heads of 582, 205 and 116 tokens) were read anew in 38 of 53, 5.1 s for 1.6 on Qwen4; the head of
+   * a prompt never repeated is not written (a hybrid model's state is tens of megabytes however short it is) */
   def add(tokens: Array[Int], snapshot: Model.Snapshot, durable: Boolean = false): Unit =
     keep(tokens, snapshot)
-    if durable && store != null then store.nn.save(tokens, snapshot)
+    if durable && store != null then
+      val short = tokens.length < store.nn.minTokens
+      store.nn.save(tokens, snapshot, short = short && again(tokens))
+
+  // the short heads computed once, by their tokens; the last `PrefixCache.remembered`
+  private val once = mutable.LinkedHashSet.empty[Vector[Int]]
+  private def again(tokens: Array[Int]): Boolean =
+    val t = tokens.toVector
+    val seen = once.remove(t)
+    once += t
+    if once.size > PrefixCache.remembered then once.remove(once.head)
+    seen
 
   private def keep(tokens: Array[Int], snapshot: Model.Snapshot): Unit =
     entries.indexWhere(e => e.tokens.sameElements(tokens)) match
@@ -156,6 +170,8 @@ final class PrefixCache(var budget: Long = 4L << 30, val store: PrefixStore | Nu
     count = 0
 
 object PrefixCache:
+  /** how many short heads computed once are remembered (their tokens alone) */
+  val remembered = 256
   def startsWith(a: Array[Int], prefix: Array[Int]): Boolean =
     var i = 0
     while i < prefix.length && a(i) == prefix(i) do i += 1
