@@ -204,6 +204,9 @@ class ShortHeadSuite extends munit.FunSuite:
         val cached = s.timing.cachedTokens
         s.close()
         (chat.tokenizer.decode(out), cached, chat.marks(p).head)
+      val unread = Session(model, chat.prompt(Seq(msg("user", "Hi")), Nil), 8, chat.stops)
+      assert(unread.timing.prefillNanos >= 0 && unread.timing.decodeNanos == 0, unread.timing.toString)
+      unread.close()
       val head = "You answer with one word and nothing else. " * 10
       val other = "You say what is wrong with a text, briefly. " * 10
       assertEquals(run(head, "The capital of Japan?")._2, 0)

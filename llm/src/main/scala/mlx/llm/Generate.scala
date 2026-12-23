@@ -613,7 +613,9 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
   /** whether it ended at a stop token (else: at `maxTokens`) */
   def endedByStop: Boolean = stopped
   def timing: Timing =
-    Timing(prompt.length, firstAt - t0, made, (if endAt == 0 then System.nanoTime() else endAt) - firstAt, cached,
+    val end = if endAt == 0 then System.nanoTime() else endAt
+    val first = if firstAt == 0 then end else firstAt // no token yet, or stopped in its prompt: all of it is prefill
+    Timing(prompt.length, first - t0, made, end - first, cached,
       workNanos)
   def close(): Unit =
     if endAt == 0 then endAt = System.nanoTime()
