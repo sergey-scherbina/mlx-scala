@@ -33,4 +33,10 @@ class Qwen4HotSuite extends munit.FunSuite:
     assert(hot.reslot(0))
     assertEquals(hot.expertSlots, 0)
     assertEquals(answer(hot), reference, "reslot to all")
+    for n <- Seq(10, 20, 5) do
+      assert(hot.reslot(32, n))
+      assertEquals((hot.expertSlots, hot.hotLayers), (32, n))
+      assertEquals(answer(hot), reference, s"hot experts on $n layers")
+    assert(hot.reslot(0))
+    assertEquals((hot.expertSlots, hot.hotLayers), (0, 0))
     hot.close()

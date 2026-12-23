@@ -50,6 +50,10 @@ trait Model:
   /** its hot experts changed in place, no step running (0: all of them): whether it could — the model, its prefixes
    * and states unchanged otherwise (no reload) */
   def reslot(slots: Int): Boolean = false
+  /** the layers on hot experts now (all of a mixture's, or some: the others read all theirs from the mapped file) */
+  def hotLayers: Int = 0
+  /** hot experts on `layers` layers alone; false: the model cannot do it by layers */
+  def reslot(slots: Int, layers: Int): Boolean = false
   /** the hot experts' hits and misses so far (a miss: read from the files) */
   def expertHits: (Long, Long) = (0L, 0L)
   /** the arrays a pass reads from the model's own memory: its weights but the experts of a mixture (mapped, read from
