@@ -24,6 +24,8 @@ Apple's MLX from Scala 3 on two platforms, one model code: the JVM through FFM (
   longest kept prefix of the prompt. Snapshots only at marks: a linear layer's state is not cut back. `PrefixStore`:
   the first mark's snapshot written as safetensors (tokens in the metadata; the index is the headers), 4 GB budget —
   NOT every turn's (a 60k conversation wrote 31 GB in one run).
+  Pushed out by the budget a snapshot is written too (`spill`), one without KV blocks (Qwen4's) once in `spillGap`
+  (4096) tokens of a conversation and at its end: all of them were 6 GB a turn.
   Also kept (memory only): the state after an answer (its stop token fed, fed now if a pass did not) and just after an
   anchor token (`Chat.anchors`: `<tool_call>`) — the next turn of an agent begins there.
 - LIVE STATE SIZE (2026-12-16): `Model.State.bytes` (`Model.Bytes`: KV blocks, `kvShared` of them a snapshot holds

@@ -58,6 +58,24 @@ class PrefixCacheSuite extends munit.FunSuite:
     assert(s1.closed)
     assert(!s2.closed)
 
+  test("pushed out, a state without blocks is written once in `spillGap` tokens, and a conversation's end always"):
+    final class Whole extends Model.Snapshot:
+      def bytes: Long = 10L
+      def close(): Unit = ()
+      def tensors(using mlx.Scope): Vector[(String, mlx.Arr)] = Vector("s" -> mlx.Mlx.ints(Array(1, 2), 2))
+      def meta: Map[String, String] = Map.empty
+    val dir = java.nio.file.Files.createTempDirectory("spill")
+    val store = PrefixStore(dir, null.asInstanceOf[Model])
+    val c = PrefixCache(10L, store)              // one snapshot in memory: each add pushes the one before out
+    def talk(k: Int, n: Int) = Array.tabulate(n)(i => i * 10 + k)
+    val lengths = Seq(20000, 20030, 20060, 20090, 24000, 24200, 24230, 24260)
+    def onDisk = lengths.filter(n => store.best(talk(1, n + 1), n - 1).contains(n))
+    lengths.foreach(n => c.add(talk(1, n), Whole()))
+    assertEquals(onDisk, Seq(20000, 24200))      // 24200 is past 4096 from 20000; the others are not
+    c.add(talk(2, 5000), Whole())                // another conversation: this one's end is written however near
+    assertEquals(onDisk, Seq(20000, 24200, 24260))
+    assertEquals(c.spilled, 3)
+
   test("twins: the leader keeps the state of all but the last token; the same prompt after it feeds nothing"):
     val dir = Models.snapshot("mlx-community/Qwen3-4B-4bit")
     assume(dir.isDefined, "Qwen3-4B-4bit is not in the HuggingFace cache")

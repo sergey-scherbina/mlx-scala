@@ -11,7 +11,10 @@ import scala.collection.mutable
  * longer than any in memory is loaded from there. SPILLED, NOT LOST (`spill`, with a store): a snapshot the budget
  * pushes out is written to the store as it goes — an agent's own tool calling the same gateway (the weft loop's
  * 4k-token prompts) pushed the agent's conversation out between two of its turns, the next turn computed 1–3k tokens
- * again; on disk its KV blocks are written once (content addressed), a turn adds its own */
+ * again; on disk its KV blocks are written once (content addressed), a turn adds its own. A state WITHOUT blocks
+ * (Qwen4's: written whole, 0.5–0.8 GB at 30–50k tokens) only where it is worth it (`near`): an agent's turn leaves
+ * eight snapshots a few dozen tokens apart, each pushing the one before out — 6 GB written a turn, on the disk the
+ * weights are read from, and two turns of one conversation filled the store */
 final class PrefixCache(var budget: Long = 4L << 30, val store: PrefixStore | Null = null, var spill: Boolean = true):
   private final class Entry(val tokens: Array[Int], val snapshot: Model.Snapshot)
   private val entries = mutable.ArrayBuffer.empty[Entry]     // the most recently used last
@@ -47,10 +50,18 @@ final class PrefixCache(var budget: Long = 4L << 30, val store: PrefixStore | Nu
     count = entries.size
     e.snapshot.close()
 
-  /** the least recently used pushed out by the budget: on disk first (`spill`) */
+  /** whether what `e` holds is all but there without it: a longer snapshot of its conversation in memory, and on disk
+   * a prefix at most `PrefixCache.spillGap` tokens shorter (what a prompt parting between the two computes again) */
+  private def near(e: Entry): Boolean =
+    val n = e.tokens.length
+    KvCache.tableOf(e.snapshot).isEmpty &&
+      entries.exists(o => o.tokens.length > n && PrefixCache.startsWith(o.tokens, e.tokens)) &&
+      store.nn.best(e.tokens, n - PrefixCache.spillGap - 1).isDefined
+
+  /** the least recently used pushed out by the budget: on disk first (`spill`), unless `near` */
   private def evict(): Unit =
-    if spill && store != null then
-      val e = entries(0)
+    val e = entries(0)
+    if spill && store != null && !near(e) then
       try
         val n = store.nn.size
         store.nn.save(e.tokens, e.snapshot)
@@ -172,6 +183,8 @@ final class PrefixCache(var budget: Long = 4L << 30, val store: PrefixStore | Nu
 object PrefixCache:
   /** how many short heads computed once are remembered (their tokens alone) */
   val remembered = 256
+  /** a snapshot pushed out is not written when the disk has its prefix this close (tokens; Qwen4 reads them in 20 s) */
+  val spillGap = 4096
   def startsWith(a: Array[Int], prefix: Array[Int]): Boolean =
     var i = 0
     while i < prefix.length && a(i) == prefix(i) do i += 1
