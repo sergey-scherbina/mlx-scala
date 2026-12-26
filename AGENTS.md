@@ -63,6 +63,9 @@ Apple's MLX from Scala 3 on two platforms, one model code: the JVM through FFM (
   from the disk again, 17 GB in 10 s. Both computed in the model on the same inputs, 99 passes: 0.15% apart (rms), the
   worst row 0.4%, bfloat16's rounding; against float32 the kernel is the nearer one or equal (`exactBench`). So the
   other first token of the 12k prompt (Qwen4Suite) is the rounding carried through the layers, not a wrong attention.
+- `IndexState`'s raw keys lie as `LongKv`'s positions do, a history and a tail (12 MB a layer at 46k tokens were made
+  anew each token): 46k context 51.7-53.3 -> 53.3-55.3 tok/s, three runs a build alternated, short answers 81 in both.
+- MLX's peak of 35.3 GB is the LOADING: the files mapped whole (35.2 GB) with the n-gram tables, which stay on disk.
 - Qwen4Suite loads the 35B past `BigModel`'s room guard (`Qwen4Load` directly): the gateway's model unloaded first, and
   nothing else big running.
 - `Sampling` (greedy / temperature, top_k by argpartition, top_p by cumsum, categorical, seed); `Sampling.of(dir)`

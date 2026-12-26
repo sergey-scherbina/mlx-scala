@@ -281,32 +281,57 @@ object PleState:
     def close(): Unit = scope.close()
 
 /** a full-attention layer's INDEXER state: the raw index keys of every position [1, L, d], and the keys of the
- * complete blocks (mean of a block's raw keys, normed, rotated) [1, 1, B, d] — made when a context first needs them */
+ * complete blocks (mean of a block's raw keys, normed, rotated) [1, 1, B, d] — made when a context first needs them.
+ * The raw keys lie as `LongKv`'s do: a history not written again and a short `late` tail, all a decode step makes anew */
 final class IndexState:
+  import Mlx.*
   val scope = new Scope
-  var raw: Arr | Null = null
+  private var raw: Arr | Null = null
+  private var late: Arr | Null = null
   var blocks: Arr | Null = null
   var count = 0
-  def bytes: Long = (if raw == null then 0L else raw.nn.nbytes) + (if blocks == null then 0L else blocks.nn.nbytes)
+  private def held(a: Arr | Null): Int = if a == null then 0 else a.dim(1)
+  private def put(r: Arr | Null, l: Arr | Null): Unit =
+    val old = Seq(raw, late).filter(a => a != null && !(a eq r) && !(a eq l))
+    raw = r; late = l
+    old.foreach(a => scope.release(a.nn))
+  /** the positions whose raw keys it holds */
+  def length: Int = held(raw) + held(late)
+  /** the raw keys [1, n, d] of the next n positions */
+  def add(fresh: Arr)(using Scope): Unit =
+    val n = fresh.dim(1)
+    val whole = n > LongKv.few || held(late) + n > LongKv.tailMost
+    val before = (if whole then Seq(raw, late) else Seq(late)).filter(_ != null).map(_.nn)
+    val a = Qwen4.kept(if before.isEmpty then fresh else concatenate(before :+ fresh, 1), n).moveTo(scope)
+    if whole then put(a, null) else put(raw, a)
+  /** the raw keys of the positions from..until */
+  def rawOf(from: Int, until: Int)(using Scope): Arr =
+    val h = held(raw)
+    def cut(a: Arr, f: Int, u: Int) = slice(a, Seq(0, f, 0), Seq(1, u, a.dim(2)))
+    if until <= h then cut(raw.nn, from, until)
+    else if from >= h then cut(late.nn, from - h, until - h)
+    else concatenate(Seq(cut(raw.nn, from, h), cut(late.nn, 0, until - h)), 1)
+  def bytes: Long = Seq(raw, late, blocks).filter(_ != null).map(_.nn.nbytes).sum
   def snapshot(): IndexState.Snap =
     val sc = new Scope
-    IndexState.Snap(sc, if raw == null then null else raw.nn.retain(sc), if blocks == null then null else blocks.nn.retain(sc),
-      count)
+    def keep(a: Arr | Null) = if a == null then null else a.nn.retain(sc)
+    IndexState.Snap(sc, keep(raw), keep(late), keep(blocks), count)
   def restore(snap: IndexState.Snap): Unit =
-    val (r0, b0) = (raw, blocks)
-    raw = if snap.raw == null then null else snap.raw.nn.retain(scope)
-    blocks = if snap.blocks == null then null else snap.blocks.nn.retain(scope)
+    def keep(a: Arr | Null) = if a == null then null else a.nn.retain(scope)
+    put(keep(snap.history), keep(snap.late))
+    val b0 = blocks
+    blocks = keep(snap.blocks)
     count = snap.count
-    if r0 != null then scope.release(r0.nn)
     if b0 != null then scope.release(b0.nn)
   /** back to `len` positions: the raw keys past them dropped, and the blocks no longer complete (`ratio` tokens each) */
   def truncate(len: Int, ratio: Int): Unit =
-    import Mlx.*
     given Scope = scope
-    if raw != null && raw.nn.dim(1) > len then
-      val old = raw.nn
-      raw = slice(old, Seq(0, 0, 0), Seq(1, len, old.dim(2)))   // computed with the next step, which adds to it
-      scope.release(old)
+    val h = held(raw)
+    // computed with the next step, which adds to it
+    def cut(a: Arr, n: Int) = slice(a, Seq(0, 0, 0), Seq(1, n, a.dim(2)))
+    if len < h then put(if len == 0 then null else cut(raw.nn, len), null)
+    else if len == h then put(raw, null)
+    else if len < length then put(raw, cut(late.nn, len - h))
     val whole = len / ratio
     if blocks != null && count > whole then
       val old = blocks.nn
@@ -316,10 +341,13 @@ final class IndexState:
   def close(): Unit = scope.close()
 
 object IndexState:
-  final class Snap(private[llm] val scope: Scope, private[llm] val raw: Arr | Null, private[llm] val blocks: Arr | Null,
-      val count: Int):
-    val bytes: Long = (if raw == null then 0L else raw.nn.shape.product * 2L) +
-      (if blocks == null then 0L else blocks.nn.shape.product * 2L)
+  final class Snap(private[llm] val scope: Scope, private[llm] val history: Arr | Null, private[llm] val late: Arr | Null,
+      private[llm] val blocks: Arr | Null, val count: Int):
+    /** the raw keys in one array, as the files keep them */
+    private[llm] def raw(using Scope): Arr | Null =
+      if late == null then history else if history == null then late
+      else Mlx.concatenate(Seq(history.nn, late.nn), 1)
+    val bytes: Long = Seq(history, late, blocks).filter(_ != null).map(_.nn.shape.product * 2L).sum
     def close(): Unit = scope.close()
 
 /** Qwen4's state: a layer's cache (linear state or KV) and each PLE and indexer layer's */
@@ -813,7 +841,7 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
     if idx.count < complete then
       val from = idx.count
       val m = complete - from
-      val raw = slice(idx.raw.nn, Seq(0, from * ratio, 0), Seq(1, complete * ratio, d))
+      val raw = idx.rawOf(from * ratio, complete * ratio)
       val mean = astype(multiply(sum(reshape(astype(raw, Dtype.Float32), 1, m, ratio, d), 2), scalar(1f / ratio)),
         raw.dtype)
       val fresh = rope(reshape(headNorm(mean, l.indexKNorm), 1, 1, m, d), ropeDims, false, ropeTheta, ratio.toFloat, from)
@@ -952,12 +980,7 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
     // the indexer's raw key of every position, kept always: a long context's blocks are made from them
     val rawNew = reshape(slice(reshape(l.indexQk(x), 1, n, indexerHeads + indexerKvHeads, indexerHeadDim),
       Seq(0, 0, indexerHeads, 0), Seq(1, n, indexerHeads + indexerKvHeads, indexerHeadDim)), 1, n, indexerHeadDim)
-    stage("idx raw") {
-      val raw0 = idx.raw
-      idx.raw = Qwen4.kept(if raw0 == null then rawNew else concatenate(Seq(raw0.nn, rawNew), 1), n).moveTo(idx.scope)
-      if raw0 != null then idx.scope.release(raw0.nn)
-      idx.raw.nn
-    }
+    stage("idx raw")(idx.add(rawNew))
     val qg = reshape(l.q(x), 1, n, heads, 2 * headDim)
     val q = slice(qg, Seq(0, 0, 0, 0), Seq(1, n, heads, headDim))
     val gate = reshape(slice(qg, Seq(0, 0, 0, headDim), Seq(1, n, heads, 2 * headDim)), 1, n, heads * headDim)
@@ -1005,9 +1028,7 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
       // the indexer's raw key of this position, kept always: a long context's blocks are made from them
       val rawNew = reshape(slice(rowOf(rawAll, r), Seq(0, 0, indexerHeads, 0),
         Seq(1, n, indexerHeads + indexerKvHeads, indexerHeadDim)), 1, n, indexerHeadDim)
-      val raw0 = idx.raw
-      idx.raw = Qwen4.kept(if raw0 == null then rawNew else concatenate(Seq(raw0.nn, rawNew), 1), n).moveTo(idx.scope)
-      if raw0 != null then idx.scope.release(raw0.nn)
+      idx.add(rawNew)
       val qg = rowOf(qgAll, r)
       val q = slice(qg, Seq(0, 0, 0, 0), Seq(1, n, heads, headDim))
       val gate = reshape(slice(qg, Seq(0, 0, 0, headDim), Seq(1, n, heads, 2 * headDim)), 1, n, heads * headDim)
@@ -1242,7 +1263,7 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
       ples.keys.map(i => i -> PleState.Snap(new Scope,
         meta.get(s"$i.ple.tokens").filter(_.nonEmpty).map(_.split(',').map(_.toInt)).getOrElse(Array.empty[Int]),
         tensors.get(s"$i.ple.window").orNull)).toMap,
-      blocks.filterNot(_.linear).map(l => l.i -> IndexState.Snap(new Scope, tensors.get(s"${l.i}.idx.raw").orNull,
+      blocks.filterNot(_.linear).map(l => l.i -> IndexState.Snap(new Scope, tensors.get(s"${l.i}.idx.raw").orNull, null,
         tensors.get(s"${l.i}.idx.blocks").orNull, meta.get(s"${l.i}.idx.count").map(_.toInt).getOrElse(0))).toMap,
       owner)
 

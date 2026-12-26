@@ -25,10 +25,10 @@ class RewindSuite extends munit.FunSuite:
   test("the indexer's raw keys and blocks cut to the positions kept"):
     given s: Scope = new Scope
     val x = IndexState()
-    x.raw = contiguous(floats(Array.tabulate(22)(_.toFloat), 1, 11, 2)).eval().moveTo(x.scope)
+    x.add(contiguous(floats(Array.tabulate(22)(_.toFloat), 1, 11, 2)))
     x.blocks = contiguous(floats(Array.tabulate(4)(_.toFloat), 1, 1, 2, 2)).eval().moveTo(x.scope)
     x.count = 2
     x.truncate(7, 4)
-    assertEquals((x.raw.nn.toFloats.toSeq, x.blocks.nn.toFloats.toSeq, x.count), ((0 until 14).map(_.toFloat),
-      Seq(0f, 1f), 1))
+    assertEquals((contiguous(x.rawOf(0, x.length)).toFloats.toSeq, x.blocks.nn.toFloats.toSeq, x.count),
+      ((0 until 14).map(_.toFloat), Seq(0f, 1f), 1))
     x.close(); s.close()
