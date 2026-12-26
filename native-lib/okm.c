@@ -67,8 +67,11 @@ int okm_eval_all(void** as, int n) {
 int okm_item_i32(void* a) { int32_t r = 0; mlx_array_item_int32(&r, A(a)); return r; }
 // all of it as int32, into out (n at most): its size, or -1
 int okm_to_i32(void* a, int* out, int n) {
-  mlx_array c = mlx_array_new();
-  if (mlx_astype(&c, A(a), MLX_INT32, S) || mlx_array_eval(c)) { mlx_array_free(c); return -1; }
+  // in the order of its shape, whatever its layout in memory: a slice, a transpose, a take along an inner axis
+  mlx_array c = mlx_array_new(), t = mlx_array_new();
+  int bad = mlx_astype(&t, A(a), MLX_INT32, S) || mlx_contiguous(&c, t, false, S) || mlx_array_eval(c);
+  mlx_array_free(t);
+  if (bad) { mlx_array_free(c); return -1; }
   int size = (int)mlx_array_size(c);
   memcpy(out, mlx_array_data_int32(c), sizeof(int) * (size < n ? size : n));
   mlx_array_free(c);
@@ -91,8 +94,11 @@ void* okm_from_f32(const float* data, const int* shape, int ndim) {
 }
 // all of it as float32, into out (n at most): its size, or -1
 int okm_to_f32(void* a, float* out, int n) {
-  mlx_array c = mlx_array_new();
-  if (mlx_astype(&c, A(a), MLX_FLOAT32, S) || mlx_array_eval(c)) { mlx_array_free(c); return -1; }
+  // in the order of its shape, whatever its layout in memory: a slice, a transpose, a take along an inner axis
+  mlx_array c = mlx_array_new(), t = mlx_array_new();
+  int bad = mlx_astype(&t, A(a), MLX_FLOAT32, S) || mlx_contiguous(&c, t, false, S) || mlx_array_eval(c);
+  mlx_array_free(t);
+  if (bad) { mlx_array_free(c); return -1; }
   int size = (int)mlx_array_size(c);
   memcpy(out, mlx_array_data_float32(c), sizeof(float) * (size < n ? size : n));
   mlx_array_free(c);
