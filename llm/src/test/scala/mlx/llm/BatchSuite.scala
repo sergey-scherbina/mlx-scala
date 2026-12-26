@@ -169,27 +169,58 @@ class BatchAloneSuite extends munit.FunSuite:
     d.nn.close()
     def ask(of: String) = chat.ask(s"Write a numbered list of ten facts about $of.", Map("enable_thinking" -> false))
     def left(s: Session) = Iterator.continually(s.next()).takeWhile(_.isDefined).flatten.toVector
-    val alone = Seq("the Moon", "Mars").map(x => left(Session(model, ask(x), 100, chat.stops)))
+    val alone = Seq("the Moon" -> 40, "Mars" -> 160).map((x, n) => left(Session(model, ask(x), n, chat.stops)))
     val batch = Batch(model)
-    val a = Session(model, ask("the Moon"), 100, chat.stops, drafts = 2, batch = batch)
-    val headA = Vector.fill(10)(a.next()).flatten
+    val a = Session(model, ask("the Moon"), 40, chat.stops, drafts = 2, batch = batch)
+    var gotA = Vector.fill(10)(a.next()).flatten
     assert(a.draftingNow, "a drafts alone")
-    val b = Session(model, ask("Mars"), 100, chat.stops, drafts = 2, batch = batch)
-    val beside = Vector.fill(15)((b.next(), a.next()))
-    assert(!a.draftingNow && !b.draftingNow, "both plain beside each other")
+    val b = Session(model, ask("Mars"), 160, chat.stops, drafts = 2, batch = batch)
+    var gotB = Vector.empty[Int]
+    // a token of each in turn, until `s` has none: what a round made ahead is not left in a queue
+    def beside(s: Session, keep: Int => Unit): Unit =
+      var more = true
+      var shared = 0
+      while more do
+        gotB ++= b.next()
+        s.next() match
+          case Some(t) => keep(t); shared += 1
+          case None => more = false
+        // (its last tokens may be made already: b is alone then)
+        if shared == 5 then assert(!b.draftingNow, "plain beside another")
+      s.close()
+    beside(a, gotA :+= _)
     assert(batch.stepped > batch.rounds, "stepped together")
-    val takenA = a.taken
-    val gotA = headA ++ beside.flatMap(_._2) ++ left(a)
-    a.close()
-    val gotB = beside.flatMap(_._1) ++ Vector.fill(10)(b.next()).flatten
-    assert(b.draftingNow, "b drafts once alone")
-    val allB = gotB ++ left(b)
-    assert(b.taken > 0, "b's drafts are taken")
-    for (got, ref, name) <- Seq((gotA, alone(0), "a"), (allB, alone(1), "b")) do
-      val same = got.zip(ref).takeWhile(_ == _).length
-      println(s"$name: ${got.length} tokens (alone ${ref.length}), the same first $same; a's drafts taken before: $takenA")
-      assert(same >= 25, s"$name parts at $same")
-      assert(math.abs(got.length - ref.length) <= 100 - same, s"$name lost or doubled tokens")
+    gotB ++= Vector.fill(20)(b.next()).flatten
+    assert(b.draftingNow, "b, begun beside another, drafts once alone")
+    val first = b.taken
+    assert(first > 0, "its drafts are taken")
+    beside(Session(model, ask("Venus"), 10, chat.stops, drafts = 2, batch = batch), _ => ())
+    gotB ++= Vector.fill(20)(b.next()).flatten
+    assert(b.draftingNow, "and once more, after another came and went")
+    gotB ++= left(b)
+    assert(b.taken > first, "its drafts are taken again")
+    b.close()
+    // EVERY TOKEN THE MODEL'S OWN: the text fed at once, how far each token is below the best one there, of the logits'
+    // range. Rounds part from a session alone at near ties; a token fed twice or not at all gives gaps of tens of %
+    def gaps(prompt: Array[Int], got: Vector[Int]): Vector[Float] =
+      given t: Scope = new Scope
+      val st = model.newState()
+      val fed = prompt ++ got.dropRight(1)
+      val v = contiguous(astype(model.logitsAll(Mlx.ints(fed, 1, fed.length), st), Dtype.Float32)).toFloats
+      val w = v.length / fed.length
+      val r = got.indices.map { i =>
+        val at = (prompt.length - 1 + i) * w
+        val row = v.slice(at, at + w)
+        (row.max - row(got(i))) / (row.max - row.min) }.toVector
+      st.close(); t.close()
+      r
+    for (got, ref, of) <- Seq((gotA, alone(0), "the Moon"), (gotB, alone(1), "Mars")) do
+      val (g, own) = (gaps(ask(of), got), gaps(ask(of), ref))
+      println(f"$of: ${got.length} tokens (alone ${ref.length}), the same first " +
+        f"${got.zip(ref).takeWhile(_ == _).length}; the farthest below the best ${100 * g.max}%.2f%% of the range " +
+        f"(alone ${100 * own.max}%.2f%%), not the best ${g.count(_ > 0)} (alone ${own.count(_ > 0)})")
+      assertEquals(got.length, ref.length, s"$of: tokens lost or doubled")
+      assert(g.max < 0.03f, s"$of: a token that is not the model's, ${100 * g.max}%")
     model.close()
 
 /** THE PROMPT IN CHUNKS (`prefillStep`): fed 61 tokens a call, the same greedy tokens as fed whole; and fed while
