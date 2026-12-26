@@ -43,6 +43,13 @@ Apple's MLX from Scala 3 on two platforms, one model code: the JVM through FFM (
   51 -> 61 tok/s alone, 68 -> 93 for two at once, 85 -> 116 for three; with copies on 5-10 layers (their picks are read
   on the host, a wait each) +4 to +25%, noisy. The same tokens alone and on 6k-token prompts; two at once vary between
   runs in both modes (which round a session joins in: near ties).
+- `LongKv` (Qwen4's KV cache, 2026-12-26): a history never written again and a tail of at most 1024 positions; a decode
+  step copies the tail alone and picks its positions from both. `KvCache` joins all its blocks each step. `kvBench`, ten
+  layers' worth a step, steps overlapping, beside another load, median (best): 13k tokens 7-9 (2.8) -> 1.5-2.0 (0.9) ms,
+  50k 21-29 (6.3) -> 1.7 (1.1), 100k 55 (11.4) -> 1.5 (1.2). One array written in place: 13 ms at 100k — MLX copies it
+  when a step on the GPU still holds it. The whole model on it: NOT measured yet.
+  Tried and left out: a kernel choosing the best blocks without argpartition's sort: 8 -> 1.5 ms a layer and 512-token
+  chunk at 100k, about 1% of the chunk.
 - `Sampling` (greedy / temperature, top_k by argpartition, top_p by cumsum, categorical, seed); `Sampling.of(dir)`
   reads generation_config.json. Decode: `Session.next` builds and starts the next step BEFORE reading the current
   token (else no overlap: 13%); okm.c compiles mlx_lm's compiled functions (silu, swiglu, precise_swiglu,

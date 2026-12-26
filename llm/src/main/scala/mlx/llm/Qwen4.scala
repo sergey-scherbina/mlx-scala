@@ -297,27 +297,28 @@ object IndexState:
     def close(): Unit = scope.close()
 
 /** Qwen4's state: a layer's cache (linear state or KV) and each PLE and indexer layer's */
-final class Qwen4State(val caches: Vector[LinearState | KvCache], val ple: Map[Int, PleState],
+final class Qwen4State(val caches: Vector[LinearState | LongKv], val ple: Map[Int, PleState],
     val index: Map[Int, IndexState]) extends Model.State:
   def close(): Unit =
-    caches.foreach { case c: KvCache => c.close(); case l: LinearState => l.close() }
+    caches.foreach { case c: LongKv => c.close(); case l: LinearState => l.close() }
     ple.values.foreach(_.close())
     index.values.foreach(_.close())
-  def offset: Int = caches.collectFirst { case c: KvCache => c.offset }.getOrElse(0)
+  def offset: Int = caches.collectFirst { case c: LongKv => c.offset }.getOrElse(0)
   override def bytes: Model.Bytes =
-    Qwen35.bytesOf(caches) + Model.Bytes(0L, 0L, ple.values.map(_.bytes).sum + index.values.map(_.bytes).sum)
+    caches.map { case c: LongKv => c.bytes; case l: LinearState => Model.Bytes(0L, 0L, l.bytes) }
+      .foldLeft(Model.Bytes(0L, 0L, 0L))(_ + _) + Model.Bytes(0L, 0L, ple.values.map(_.bytes).sum + index.values.map(_.bytes).sum)
   def snapshot(): Model.Snapshot = Qwen4.Snapshot(
-    caches.map { case c: KvCache => c.snapshot(); case l: LinearState => l.snapshot() },
+    caches.map { case c: LongKv => c.snapshot(); case l: LinearState => l.snapshot() },
     ple.view.mapValues(_.snapshot()).toMap, index.view.mapValues(_.snapshot()).toMap)
   // where it is now: the KV caches' offsets, the recurrent, PLE and indexer states as they are (held: arrays do not
   // change). Nothing records each step's state, so a rewind is to the checkpoint itself: the caller feeds the kept again
   def checkpoint(): Model.Checkpoint = Qwen4.Place(
-    caches.map { case c: KvCache => c.offset; case l: LinearState => l.snapshot() },
+    caches.map { case c: LongKv => c.offset; case l: LinearState => l.snapshot() },
     ple.view.mapValues(_.snapshot()).toMap, index.view.mapValues(_.snapshot()).toMap)
   def rewind(c: Model.Checkpoint, keep: Int): Boolean =
     val place = c.asInstanceOf[Qwen4.Place]
     caches.zip(place.at).foreach {
-      case (k: KvCache, o: Int) => k.offset = o
+      case (k: LongKv, o: Int) => k.offset = o
       case (l: LinearState, snap: LinearState.Snap) => l.rewind(snap)
       case _ => sys.error("a checkpoint of another state")
     }
@@ -835,7 +836,7 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
    * [n, 2, topk·ratio + ratio - 1, d] and attended as a batch of n single queries — as `decodePositions` for one, and
    * the same selection as `sparseMask`'s (ties aside) without the n × len mask and the attention over every key.
    * In groups of `gatherGroup` queries, which bounds the gathered keys' memory */
-  private def sparseGather(l: Layer, x: Arr, idx: IndexState, offset: Int, qs: Arr, keys: Arr, values: Arr, scale: Float)
+  private def sparseGather(l: Layer, x: Arr, idx: IndexState, offset: Int, qs: Arr, cache: LongKv, scale: Float)
       (using Scope): Arr =
     val n = x.dim(1)
     val len = offset + n
@@ -863,8 +864,9 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
       val to = math.min(n, from + Qwen4.gatherGroup)
       val g = to - from
       val pos = reshape(slice(at, Seq(from, 0), Seq(to, m)), g * m)
-      val kg = transpose(reshape(take(keys, pos, 2), kvHeads, g, m, headDim), 1, 0, 2, 3)  // [g, kv, m, d]
-      val vg = transpose(reshape(take(values, pos, 2), kvHeads, g, m, headDim), 1, 0, 2, 3)
+      val (kp, vp) = cache.pick(pos)
+      val kg = transpose(reshape(kp, kvHeads, g, m, headDim), 1, 0, 2, 3)                    // [g, kv, m, d]
+      val vg = transpose(reshape(vp, kvHeads, g, m, headDim), 1, 0, 2, 3)
       val qg = transpose(slice(qs, Seq(0, 0, from, 0), Seq(1, heads, to, headDim)), 2, 1, 0, 3)  // [g, heads, 1, d]
       val a = Mlx.attentionMasked(qg, kg, vg, scale, slice(mask, Seq(from, 0, 0, 0), Seq(to, 1, 1, m)))
       transpose(a, 2, 1, 0, 3)                                                               // [1, heads, g, d]
@@ -897,7 +899,7 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
   /** a full-attention layer on x [1, n, H]: queries with an output gate (the projection's second half), q and k normed
    * per head, partial RoPE, attention over the cache — causal while the context's complete blocks are within the
    * indexer's budget (2048 tokens), under the sparse selection's mask past it */
-  private def attention(l: Layer, x: Arr, cache: KvCache, idx: IndexState)(using Scope): Arr =
+  private def attention(l: Layer, x: Arr, cache: LongKv, idx: IndexState)(using Scope): Arr =
     val n = x.dim(1)
     val offset = cache.offset
     val len = offset + n
@@ -917,26 +919,30 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
     val ks = rope(transpose(headNorm(reshape(l.k(x), 1, n, kvHeads, headDim), l.kNorm), 0, 2, 1, 3), ropeDims, false,
       ropeTheta, 1f, offset)
     val vs = transpose(reshape(l.v(x), 1, n, kvHeads, headDim), 0, 2, 1, 3)
-    val (keys, values) = cache.update(ks, vs)
+    cache.add(ks, vs)
     val scale = (1.0 / math.sqrt(headDim)).toFloat
     val a =
-      if len / indexerCompress <= indexerBudget / indexerCompress then Mlx.attention(qs, keys, values, scale, causal = n > 1)
+      if len / indexerCompress <= indexerBudget / indexerCompress then
+        val (keys, values) = cache.all
+        Mlx.attention(qs, keys, values, scale, causal = n > 1)
       else if n == 1 then
         val at = stage("positions")(decodePositions(l, x, idx, offset))
-        val (kSel, vSel) = stage("gather")((take(keys, at, 2), take(values, at, 2)))
+        val (kSel, vSel) = stage("gather")(cache.pick(at))
         stage("sdpa")(Mlx.attention(qs, kSel, vSel, scale, causal = false))
       else if Qwen4.qsaKernel && offset >= indexerBudget then
+        val (keys, values) = cache.all
         stage("qsa")(sparseKernel(l, x, idx, offset, qs, keys, values, scale))
       else if Qwen4.gatherPrefill && offset >= indexerBudget then
-        stage("sparse")(sparseGather(l, x, idx, offset, qs, keys, values, scale))
+        stage("sparse")(sparseGather(l, x, idx, offset, qs, cache, scale))
       else
         val mask = stage("idx mask")(sparseMask(l, x, idx, offset))
+        val (keys, values) = cache.all
         stage("sdpa")(Mlx.attentionMasked(qs, keys, values, scale, mask))
     l.o(multiply(reshape(transpose(a, 0, 2, 1, 3), 1, n, heads * headDim), sigmoid(gate)))
 
   // A BATCHED DECODE STEP of a full-attention layer: the projections in one pass over the B rows, then a row at a
   // time its RoPE at its own position, its cache, its indexer's selection and its attention
-  private def attentionRows(l: Layer, x: Arr, cs: Seq[KvCache], idxs: Seq[IndexState])(using Scope): Arr =
+  private def attentionRows(l: Layer, x: Arr, cs: Seq[LongKv], idxs: Seq[IndexState])(using Scope): Arr =
     val b = cs.length
     val n = 1
     val rawAll = reshape(l.indexQk(x), 1, b, indexerHeads + indexerKvHeads, indexerHeadDim)
@@ -962,13 +968,14 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
       val ks = rope(transpose(headNorm(reshape(rowOf(kAll, r), 1, n, kvHeads, headDim), l.kNorm), 0, 2, 1, 3), ropeDims,
         false, ropeTheta, 1f, offset)
       val vs = transpose(reshape(rowOf(vAll, r), 1, n, kvHeads, headDim), 0, 2, 1, 3)
-      val (keys, values) = cache.update(ks, vs)
+      cache.add(ks, vs)
       val a =
         if len / indexerCompress <= indexerBudget / indexerCompress then
+          val (keys, values) = cache.all
           Mlx.attention(qs, keys, values, scale, causal = false)
         else
           val at = decodePositions(l, rowOf(x, r), idx, offset)
-          val (kSel, vSel) = (take(keys, at, 2), take(values, at, 2))
+          val (kSel, vSel) = cache.pick(at)
           Mlx.attention(qs, kSel, vSel, scale, causal = false)
       multiply(reshape(transpose(a, 0, 2, 1, 3), 1, n, heads * headDim), sigmoid(gate))
     }
@@ -1001,7 +1008,7 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
     // (its RoPE at its offset, its cache, its indexer, its linear state) a row at a time
     val branch = sts.head.caches(i) match
       case _: LinearState => linearRows(l, mixed, sts.map(_.caches(i).asInstanceOf[LinearState]))
-      case _: KvCache => attentionRows(l, mixed, sts.map(_.caches(i).asInstanceOf[KvCache]), sts.map(_.index(i)))
+      case _: LongKv => attentionRows(l, mixed, sts.map(_.caches(i).asInstanceOf[LongKv]), sts.map(_.index(i)))
     val a = back(x, branch, gate.nn)
     val (mixed2, gate2) = l.mlpHyper(a)
     back(a, moe(l, mixed2), gate2.nn)
@@ -1021,11 +1028,11 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
       out
 
   /** a layer's attention (or linear) and experts on the streams x, its cache and indexer moved on */
-  private def block(l: Layer, x: Arr, cache: LinearState | KvCache, index: IndexState | Null)(using Scope): Arr =
+  private def block(l: Layer, x: Arr, cache: LinearState | LongKv, index: IndexState | Null)(using Scope): Arr =
     val (mixed, gate) = stage("attnHyper")(l.attnHyper(x))
     val branch = stage(if l.linear then "linear" else "attention")(cache match
       case s: LinearState => linearAttention(l, mixed, s)
-      case c: KvCache => attention(l, mixed, c, index.nn))
+      case c: LongKv => attention(l, mixed, c, index.nn))
     val a = stage("back1")(back(x, branch, gate.nn))
     val (mixed2, gate2) = stage("mlpHyper")(l.mlpHyper(a))
     val m = stage("moe")(moe(l, mixed2))
@@ -1068,7 +1075,7 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
 
   /** a fresh state: nothing fed yet (the PLE's history all eos) */
   def newState(): Qwen4State = Qwen4State(
-    blocks.map(l => if l.linear then LinearState() else KvCache(kvHeads, headDim, Qwen4.kvSnapBits)),
+    blocks.map(l => if l.linear then LinearState() else LongKv(kvHeads, headDim, Qwen4.kvSnapBits)),
     ples.keys.map(i => i -> PleState(Array.fill(ngramSize - 1)(ngramEos))).toMap,
     blocks.filterNot(_.linear).map(l => l.i -> IndexState()).toMap)
 
@@ -1122,7 +1129,7 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
   private lazy val mtpHiddenNorm = centred("mtp.pre_fc_norm_hidden.weight")
 
   override def newDraft(): Model.Draft | Null =
-    if mtpLayer == null then null else Qwen4Draft(KvCache(kvHeads, headDim), IndexState(), indexerCompress)
+    if mtpLayer == null then null else Qwen4Draft(LongKv(kvHeads, headDim), IndexState(), indexerCompress)
 
   override def draft(h0: Arr, ids: Arr, d: Model.Draft)(using s: Scope): Arr =
     val dr = d.asInstanceOf[Qwen4Draft]
@@ -1174,7 +1181,7 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
     val st = newState()
     val sn = snapshot.asInstanceOf[Qwen4.Snapshot]
     st.caches.zip(sn.snaps).foreach {
-      case (c: KvCache, k: KvCache.Snap) => c.restore(k)
+      case (c: LongKv, k: KvCache.Snap) => c.restore(k)
       case (l: LinearState, k: LinearState.Snap) => l.restore(k)
       case _ => sys.error("a snapshot of another model")
     }
@@ -1249,7 +1256,7 @@ object Qwen4Load:
     Qwen4(config, trunk, own, located, if hot then hotFor(expertSlots, _ => true) else Map.empty, hotFor)
 
 /** Qwen4's draft layer's state: its KV cache and its indexer's; the positions set back drop the guesses past them */
-final class Qwen4Draft(val kv: KvCache, val index: IndexState, ratio: Int) extends Model.Draft:
+final class Qwen4Draft(val kv: LongKv, val index: IndexState, ratio: Int) extends Model.Draft:
   def offset: Int = kv.offset
   def offset_=(at: Int): Unit =
     kv.offset = at

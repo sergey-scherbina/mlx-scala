@@ -47,10 +47,9 @@ final class QLinear(w: Arr, scales: Arr, biases: Arr, groupSize: Int, bits: Int)
 /** A LAYER'S KV CACHE: the keys and values of the positions so far in blocks of `KvCache.block` positions, a block
  * table naming them in order. A position is written into the tail block alone, so a write copies a block, not the
  * whole cache; attention reads the positions so far gathered through the table, only as deep as asked. A snapshot
- * shares the blocks (refcounted): a sealed block is immutable, the tail block copy-on-write. NOT in place: MLX's
- * SliceUpdate copies the source into a new buffer before writing the slice (its Metal eval does `copy_gpu(in, out)`;
- * it never donates `in` even when `in.is_donatable`), so a block's write copies that block. Removing even that needs
- * the donation patch, or a paged attention kernel */
+ * shares the blocks (refcounted): a sealed block is immutable, the tail block copy-on-write. NOT in place in
+ * a decode: MLX's SliceUpdate writes in place only when nothing on the GPU still holds the array, and a step is begun
+ * while the one before it runs, so a block's write copies that block. A sparse attention's cache is `LongKv` */
 final class KvCache(kvHeads: Int, headDim: Int, snapBits: Int = 0) extends Model.Draft:
   private var store = new KvCache.Blocks
   private val table = scala.collection.mutable.ArrayBuffer.empty[Int]
