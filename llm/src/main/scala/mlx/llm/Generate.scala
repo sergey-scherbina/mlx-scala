@@ -674,7 +674,7 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
 
 object Session:
   /** the last tokens a repeat must be like: at least, and at most after wrong guesses (doubled each time) */
-  @volatile var likeLeast: Int = 4
+  @volatile var likeLeast: Int = 8
   val likeMost = 32
   /** a repeat in the text of at least this many tokens is checked instead of the draft layer's guesses (0: never):
    * MLX_SCALA_LOOKUP_MIN, 6 */
