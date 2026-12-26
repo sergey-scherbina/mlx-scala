@@ -252,6 +252,7 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
       if prompt.length - at > 1 then
         val next = points.find(_ > at).getOrElse(Int.MaxValue)
         val m = math.min(math.min(math.max(1, chunk), prompt.length - at - 1), next - at)
+        model.foresee(prompt, at + m, math.min(prompt.length - 1, at + m + math.max(1, chunk)))
         if !drafting then Scope(carry)(model.logits(Mlx.ints(prompt.slice(at, at + m), 1, m), state.nn).eval())
         else Scope(carry) {
           // the draft layer fed too: each position's hidden state and the token after it

@@ -139,6 +139,10 @@ object NGram:
   /** each head's table size (a prime) and its first row */
   def heads(c: Qwen4Config, pleIndex: Int): (Array[Long], Array[Long]) =
     val n = (c.ngramSize - 1) * c.headsPerNgram
+    primes.getOrElseUpdate((c.ngramVocabBase, n, pleIndex), headsOf(c, pleIndex, n))
+  // found once: asked for at each step
+  private val primes = scala.collection.concurrent.TrieMap.empty[(Any, Int, Int), (Array[Long], Array[Long])]
+  private def headsOf(c: Qwen4Config, pleIndex: Int, n: Int): (Array[Long], Array[Long]) =
     val sizes = Array.tabulate(n)(h => nthPrimeAfter(c.ngramVocabBase - 1, pleIndex * n + h + 1))
     (sizes, sizes.scanLeft(0L)(_ + _).take(n))
 
@@ -225,6 +229,8 @@ object Qwen4:
   private[llm] def kept(a: Arr, n: Int): Arr = if ahead && n <= 8 then a.evalAsync() else a.eval()
   /** query heads of one KV head a Qsa threadgroup serves: K and V once for all of them (2 is the measured best) */
   @volatile var qsaHeads = 2
+  /** a prompt's next chunk's n-gram rows read while this one is computed (MLX_SCALA_ROWS_AHEAD=0: off) */
+  @volatile var rowsAhead = !sys.env.get("MLX_SCALA_ROWS_AHEAD").contains("0")
   /** queries per gathered group */
   val gatherGroup = 128
   /** the picks of each layer's experts counted over every pass (prefill and decode), `[layer][expert]` — for choosing
@@ -610,7 +616,8 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
       }
     private val (tg, _) = quantized(s"$p.ple_embedding.ngram_embedding.shards.0")
     /** the hot rows (dequantized), by row number: see `Rows.cacheRows` */
-    val rowCache = RowCache(Rows.cacheRows)
+    private val reader = RowReader(Rows.cacheRows, row)
+    def rowCache: RowCache = reader.cache
     private def read(t: SafeTensors.Located, row: Long, bytes: Int): java.nio.ByteBuffer =
       Rows.read(t.path, t.offset + row * bytes, bytes)
 
@@ -620,13 +627,15 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
     private def lookup(rows: Array[Long])(using Scope): Arr =
       val out = Array.ofDim[Float](rows.length * rowWidth)
       val distinct = rows.distinct
-      val values = distinct.map(rowCache.get)
-      val missing = distinct.indices.filter(values(_) == null).toArray
-      Rows.each(missing.length)(m => values(missing(m)) = row(distinct(missing(m))))
-      missing.foreach(m => rowCache.put(distinct(m), values(m).nn))
-      val at = distinct.iterator.zip(values.iterator).toMap
-      for (r, j) <- rows.zipWithIndex do System.arraycopy(at(r).nn, 0, out, j * rowWidth, rowWidth)
+      val at = distinct.iterator.zip(reader.of(distinct).iterator).toMap
+      for (r, j) <- rows.zipWithIndex do System.arraycopy(at(r), 0, out, j * rowWidth, rowWidth)
       astype(floats(out, rows.length, rowWidth), Dtype.BFloat16)
+
+    /** the rows of the tokens from..until of `prompt` read in the background */
+    def foresee(prompt: Array[Int], from: Int, until: Int): Unit =
+      val past = ngramSize - 1
+      val before = (Array.fill(past)(ngramEos) ++ prompt.slice(from - past, from)).takeRight(past)
+      reader.ahead(NGram.rows(config, index, before, prompt.slice(from, until), ngramEos).flatten.distinct)
 
     /** a row off the disk, dequantized */
     private def row(r: Long): Array[Float] =
@@ -1146,6 +1155,9 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
     blocks.map(l => if l.linear then LinearState() else LongKv(kvHeads, headDim, Qwen4.kvSnapBits)),
     ples.keys.map(i => i -> PleState(Array.fill(ngramSize - 1)(ngramEos))).toMap,
     blocks.filterNot(_.linear).map(l => l.i -> IndexState()).toMap, indexerCompress)
+
+  override def foresee(prompt: Array[Int], from: Int, until: Int): Unit =
+    if Qwen4.rowsAhead && until > from then ples.values.foreach(_.foresee(prompt, from, until))
 
   /** the final mixer of the streams: [1, n, H] */
   def mixed(x: Arr)(using Scope): Arr = mixer(x)._1

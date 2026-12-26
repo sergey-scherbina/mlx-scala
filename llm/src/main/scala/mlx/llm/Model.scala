@@ -18,6 +18,9 @@ trait Model:
       owner: Scope): Model.Snapshot = snapshotOf(tensors, meta, owner)
   /** the next token's logits after `ids` [1, n], the state moved on by n */
   def logits(ids: Arr, state: Model.State)(using Scope): Arr
+  /** the tokens from..until of a prompt will be fed after those before them: what a model reads from the disk for them
+   * may be read now, in the background. Only a hint: nothing is fed */
+  def foresee(prompt: Array[Int], from: Int, until: Int): Unit = ()
   /** the logits after each of `ids` [1, n]: [1, n, V], the state moved on by n — n guesses checked in one pass */
   def logitsAll(ids: Arr, state: Model.State)(using Scope): Arr
   /** the hidden states after the last norm, of the last of `ids` [1, n] or of each: [1, 1 or n, H], the state moved

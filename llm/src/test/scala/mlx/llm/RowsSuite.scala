@@ -38,3 +38,33 @@ class RowsSuite extends munit.FunSuite:
     val c = RowCache(0)
     c.put(1L, Array(1f))
     assertEquals(c.get(1L), null)
+
+  test("RowReader: the same values whatever was read ahead, each row of an ahead read once; a failure is `of`'s"):
+    val reads = java.util.concurrent.atomic.AtomicInteger(0)
+    @volatile var broken = false
+    def value(r: Long) = Array(r.toFloat, r * 2f)
+    val x = RowReader(50, { r =>
+      if broken then throw IllegalStateException("no row")
+      reads.incrementAndGet(); value(r) })
+    val rnd = new scala.util.Random(5)
+    def some(n: Int) = Array.fill(n)(rnd.nextInt(400).toLong).distinct
+    for _ <- 0 until 300 do
+      val next = some(1 + rnd.nextInt(80))
+      if rnd.nextBoolean() then x.ahead(next)
+      if rnd.nextInt(4) == 0 then x.ahead(some(30))          // another request's, or a wrong guess
+      val asked = if rnd.nextInt(3) == 0 then some(40) else next
+      assertEquals(x.of(asked).map(_.toSeq).toSeq, asked.map(value(_).toSeq).toSeq)
+    val fresh = Array.tabulate(60)(1000L + _)
+    val before = { x.of(some(5)); Thread.sleep(50); reads.get }
+    x.ahead(fresh); x.ahead(fresh); x.of(fresh)
+    assertEquals(reads.get - before, 60)
+    // the next chunk read ahead while this one is asked for, a third of their rows the same: still there for it
+    val (a, b) = (Array.tabulate(60)(2000L + _), Array.tabulate(60)(2040L + _))
+    x.ahead(a); x.ahead(b); x.of(a); x.of(Array(2045L)); Thread.sleep(50)
+    val both = reads.get
+    assertEquals(x.of(b).map(_.toSeq).toSeq, b.map(value(_).toSeq).toSeq)
+    assertEquals(reads.get, both)
+    broken = true
+    x.ahead(Array(5000L)); intercept[IllegalStateException](x.of(Array(5000L)))
+    broken = false
+    assertEquals(x.of(Array(5000L)).head.toSeq, value(5000L).toSeq)

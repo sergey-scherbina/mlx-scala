@@ -76,3 +76,63 @@ final class RowCache(limit: Int):
     r
   }
   def put(row: Long, values: Array[Float]): Unit = if limit > 0 then synchronized { map.put(row, values); () }
+
+/** THE ROWS OF ONE TABLE by number: from the cache, or read (`read` a row, many at once) — and READ AHEAD: a prompt's
+ * next chunk is known while this one is computed, so its rows (6400 of 512 tokens of Qwen4, 0.1 s with the GPU idle)
+ * come from the disk meanwhile. What is read ahead waits outside the cache (a chunk's rows nearly fill it) until asked
+ * for. A row is always found by its number: a wrong guess of the next chunk costs reads, never a wrong value */
+final class RowReader(limit: Int, read: Long => Array[Float]):
+  val cache = RowCache(limit)
+  private final class Ahead(val rows: Array[Long]):
+    val values = new Array[Array[Float] | Null](rows.length)
+    val at: Map[Long, Int] = rows.iterator.zipWithIndex.toMap
+    val done = java.util.concurrent.CountDownLatch(1)
+  private var coming = Vector.empty[Ahead]
+
+  private def fill(rows: Array[Long], values: Array[Array[Float] | Null]): Unit =
+    val missing = rows.indices.filter(values(_) == null).toArray
+    Rows.each(missing.length)(m => values(missing(m)) = read(rows(missing(m))))
+
+  /** the values of `rows` (distinct), in their order. It takes what was read ahead for it — the most of both the same —
+   * and leaves another chunk's: neighbours share common n-grams, and by one of those the next chunk's was taken */
+  def of(rows: Array[Long]): Array[Array[Float]] =
+    val mine = synchronized {
+      val (a, b) = coming.partition { c =>
+        val both = rows.count(c.at.contains)
+        both * 2 > rows.length && both * 2 > c.rows.length
+      }
+      coming = b
+      a
+    }
+    mine.foreach(_.done.await())
+    val values = rows.map(r => mine.iterator.flatMap(a => a.at.get(r).map(a.values(_))).find(_ != null)
+      .getOrElse(cache.get(r)))
+    fill(rows, values)
+    rows.indices.foreach(i => cache.put(rows(i), values(i).nn))
+    values.map(_.nn)
+
+  /** `rows` (distinct) read in the background for an `of` to come. At most `RowReader.most` wait: the eldest (a
+   * request gone) is dropped. A failure to read is left to `of`, which reads again and throws */
+  def ahead(rows: Array[Long]): Unit =
+    val fresh = synchronized {
+      if rows.isEmpty || coming.exists(c => rows.forall(c.at.contains)) then None
+      else
+        val a = Ahead(rows)
+        coming = (coming :+ a).takeRight(RowReader.most)
+        Some(a)
+    }
+    fresh.foreach(a => RowReader.reader.execute { () =>
+      try
+        rows.indices.foreach(i => a.values(i) = cache.get(rows(i)))
+        fill(a.rows, a.values)
+      catch case _: Exception => ()
+      finally a.done.countDown()
+    })
+
+object RowReader:
+  val most = 4
+  private lazy val reader = java.util.concurrent.Executors.newSingleThreadExecutor { (r: Runnable) =>
+    val t = Thread(r, "rows-ahead")
+    t.setDaemon(true)
+    t
+  }
