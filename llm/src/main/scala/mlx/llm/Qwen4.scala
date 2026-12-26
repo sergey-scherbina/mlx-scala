@@ -212,9 +212,10 @@ object Qwen4:
   /** a prefill chunk past the indexer's budget attends over each query's own gathered keys (not a mask over all keys) */
   @volatile var gatherPrefill = true
   /** a prefill chunk past the indexer's budget attends in ONE fused kernel over the selected blocks (Qsa.scala), ahead
-   * of the gather and the mask. OFF unless MLX_SCALA_QSA=1: on a 12k-token prompt it gave another first token than
-   * mlx_vlm (1919 for 2064, Qwen4Suite), the gather path the same one */
-  @volatile var qsaKernel = sys.env.get("MLX_SCALA_QSA").contains("1")
+   * of the gather and the mask; MLX_SCALA_QSA=0: the gather. The gather copies each query's 2051 keys: at 40k tokens,
+   * a chunk of 512, 114 ms and 4.9 GB a layer against 10 ms and none (`chunkBench`), and those gigabytes put the
+   * mapped weights out of memory. As exact as the gather against float32 (`exactBench`) */
+  @volatile var qsaKernel = !sys.env.get("MLX_SCALA_QSA").contains("0")
   /** A STATE KEPT BY A DECODE STEP (an indexer's raw keys and blocks, a PLE window) is started, not waited for: it hangs
    * on the whole pass so far, so a wait here, a layer and a row each, had the CPU and the GPU take turns (66% of the
    * MLX thread's time was in it). A prompt's chunk (`n` tokens) waits: with several layers in flight it holds more */
@@ -974,7 +975,8 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
         val at = stage("positions")(decodePositions(l, x, idx, offset))
         val (kSel, vSel) = stage("gather")(cache.pick(at))
         stage("sdpa")(Mlx.attention(qs, kSel, vSel, scale, causal = false))
-      else if Qwen4.qsaKernel && offset >= indexerBudget then
+      // a prompt's chunk only: a decode's few positions pick theirs, and need not join the whole history to its tail
+      else if Qwen4.qsaKernel && n > LongKv.few && offset >= indexerBudget then
         val (keys, values) = cache.all
         stage("qsa")(sparseKernel(l, x, idx, offset, qs, keys, values, scale))
       else if Qwen4.gatherPrefill && offset >= indexerBudget then

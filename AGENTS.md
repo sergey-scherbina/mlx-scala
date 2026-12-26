@@ -57,6 +57,12 @@ Apple's MLX from Scala 3 on two platforms, one model code: the JVM through FFM (
   being copied, doubled after a miss: `Session.like*`) — by 2 or 3 nearly every place of a long text was, and was wrong;
   `LongKv`. The states after an exact rewind and after feeding again: the same tokens and positions, arrays within 3%
   (rounding), so near ties fall otherwise. `Session.draftsBack`: the drafts return to a session alone again.
+- READING A LONG PROMPT (2026-12-26, Qwen4 through okay-mlx, fresh texts, the ways alternated): `Qsa` in place of the
+  gather, 14.6k tokens 66 and 70 s -> 20 and 38 s; 46k 106 s (one run; 487 s on the build before, another hour). The
+  gather copied 4.9 GB a layer and chunk (`chunkBench`), which put the mapped weights out of memory: they were read
+  from the disk again, 17 GB in 10 s. Both computed in the model on the same inputs, 99 passes: 0.15% apart (rms), the
+  worst row 0.4%, bfloat16's rounding; against float32 the kernel is the nearer one or equal (`exactBench`). So the
+  other first token of the 12k prompt (Qwen4Suite) is the rounding carried through the layers, not a wrong attention.
 - Qwen4Suite loads the 35B past `BigModel`'s room guard (`Qwen4Load` directly): the gateway's model unloaded first, and
   nothing else big running.
 - `Sampling` (greedy / temperature, top_k by argpartition, top_p by cumsum, categorical, seed); `Sampling.of(dir)`
