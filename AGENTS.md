@@ -38,6 +38,11 @@ Apple's MLX from Scala 3 on two platforms, one model code: the JVM through FFM (
   mtp.safetensors; `Qwen35.load` reads it when there. A round: drafts from the layer (argmax), one pass checks them
   (`hiddenStates` + `head`), the state rewound as for guesses. Greedy's tokens but for bf16 near ties. 35B-A3B k=2:
   93 → 121 tok/s (`draftBench`, alternated medians); `mtpProbe` (teacher-forced: 70%), `draftProbe` (costs).
+- `Qwen4.ahead` (on; MLX_SCALA_AHEAD=0 off): what a decode step keeps (the indexer's raw keys and blocks, the PLE window)
+  is started with `evalAsync`, not waited for. Through okay-mlx on an M4 Max, 2026-12-26, modes alternated: no hot copies
+  51 -> 61 tok/s alone, 68 -> 93 for two at once, 85 -> 116 for three; with copies on 5-10 layers (their picks are read
+  on the host, a wait each) +4 to +25%, noisy. The same tokens alone and on 6k-token prompts; two at once vary between
+  runs in both modes (which round a session joins in: near ties).
 - `Sampling` (greedy / temperature, top_k by argpartition, top_p by cumsum, categorical, seed); `Sampling.of(dir)`
   reads generation_config.json. Decode: `Session.next` builds and starts the next step BEFORE reading the current
   token (else no overlap: 13%); okm.c compiles mlx_lm's compiled functions (silu, swiglu, precise_swiglu,
