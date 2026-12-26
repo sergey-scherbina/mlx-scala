@@ -63,6 +63,12 @@ Apple's MLX from Scala 3 on two platforms, one model code: the JVM through FFM (
   from the disk again, 17 GB in 10 s. Both computed in the model on the same inputs, 99 passes: 0.15% apart (rms), the
   worst row 0.4%, bfloat16's rounding; against float32 the kernel is the nearer one or equal (`exactBench`). So the
   other first token of the 12k prompt (Qwen4Suite) is the rounding carried through the layers, not a wrong attention.
+- READING, WHAT IS LEFT (2026-12-27, 14.7k tokens, the weights in memory: the arithmetic now). A stage at a time with a
+  wait after each, s of 30.8: moe 9.3, linear 5.2, attention 4.8 (its kernel 3.4), PLE 4.0 (3.3 of it 187k rows off the
+  disk), the hyper-connections 5.9 and 1.5. Rows of the next chunk read ahead (`RowReader`): 23.6 -> 22.3 s, 3 pairs.
+  The hyper-connections' norm and mix one kernel each (`HyperKernels`): 18.5-18.6 -> 17.7-18.2 s. Chunks of 1024 and
+  2048 tokens (`Qwen4.chunk`): no faster, 2048 once put 15 GB of weights out. Rest 30 s before each run: a warm machine
+  reads a third slower, and the difference drowns.
 - `IndexState`'s raw keys lie as `LongKv`'s positions do, a history and a tail (12 MB a layer at 46k tokens were made
   anew each token): 46k context 51.7-53.3 -> 53.3-55.3 tok/s, three runs a build alternated, short answers 81 in both.
 - MLX's peak of 35.3 GB is the LOADING: the files mapped whole (35.2 GB) with the n-gram tables, which stay on disk.

@@ -231,6 +231,8 @@ object Qwen4:
   @volatile var qsaHeads = 2
   /** a prompt's next chunk's n-gram rows read while this one is computed (MLX_SCALA_ROWS_AHEAD=0: off) */
   @volatile var rowsAhead = !sys.env.get("MLX_SCALA_ROWS_AHEAD").contains("0")
+  /** the hyper-connections' norm and mix as one kernel each (`HyperKernels`); MLX_SCALA_HYPER=0: MLX's operations */
+  @volatile var fusedHyper = !sys.env.get("MLX_SCALA_HYPER").contains("0")
   /** queries per gathered group */
   val gatherGroup = 128
   /** the picks of each layer's experts counted over every pass (prefill and decode), `[layer][expert]` — for choosing
@@ -543,12 +545,15 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
     private val inject: QLinear | Null = if combine then lin(s"$prefix.block_inject_weight") else null
     def apply(x: Arr)(using Scope): (Arr, Arr | Null) =
       val n = x.dim(1)
-      val normed = reshape(groupNorm(x, norm), 1, n, hcCount, hidden)
+      val fused = Qwen4.fusedHyper
+      val normed = if fused then HyperKernels.norm(x, norm, hcCount, eps) else groupNorm(x, norm)
       val flat = reshape(normed, 1, n, streamDim)
       val four = astype(scalar(hcCount.toFloat), x.dtype)
-      val mix = sigmoid(up(silu(divide(down(flat), four))))
-      val mixed = multiply(sum(multiply(reshape(mix, 1, n, hcCount, hidden), normed), -2),
-        astype(scalar(1f / hcCount), x.dtype))
+      val mix = up(silu(divide(down(flat), four)))
+      val mixed =
+        if fused then HyperKernels.mix(mix, normed, hcCount)
+        else multiply(sum(multiply(reshape(sigmoid(mix), 1, n, hcCount, hidden), normed), -2),
+          astype(scalar(1f / hcCount), x.dtype))
       val gate = if inject == null then null
         else multiply(sigmoid(divide(inject.nn(flat), four)), astype(scalar(2f), x.dtype))
       (mixed, gate)
