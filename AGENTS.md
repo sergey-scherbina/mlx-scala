@@ -47,9 +47,18 @@ Apple's MLX from Scala 3 on two platforms, one model code: the JVM through FFM (
   step copies the tail alone and picks its positions from both. `KvCache` joins all its blocks each step. `kvBench`, ten
   layers' worth a step, steps overlapping, beside another load, median (best): 13k tokens 7-9 (2.8) -> 1.5-2.0 (0.9) ms,
   50k 21-29 (6.3) -> 1.7 (1.1), 100k 55 (11.4) -> 1.5 (1.2). One array written in place: 13 ms at 100k — MLX copies it
-  when a step on the GPU still holds it. The whole model on it: NOT measured yet.
+  when a step on the GPU still holds it.
   Tried and left out: a kernel choosing the best blocks without argpartition's sort: 8 -> 1.5 ms a layer and 512-token
   chunk at 100k, about 1% of the chunk.
+- GUESSES THAT PAY (2026-12-26, Qwen4 alone, 150 tokens through okay-mlx, builds alternated, tok/s before -> after): short
+  56-64 -> 66-83, 3k tokens 41-45 -> 53-57, 14k 24-25 -> 48-52, 46k 20-21 -> 50-52, an answer copying its text 109-112 ->
+  104-114. What did it: `Qwen4State.rewind` INTO a pass (`checkpoint` has the linear layers and PLEs record it), no second
+  pass for a guess not taken (+20-40% by itself); a repeat of the text guessed only when it is like 8 tokens (3 while it is
+  being copied, doubled after a miss: `Session.like*`) — by 2 or 3 nearly every place of a long text was, and was wrong;
+  `LongKv`. The states after an exact rewind and after feeding again: the same tokens and positions, arrays within 3%
+  (rounding), so near ties fall otherwise. `Session.draftsBack`: the drafts return to a session alone again.
+- Qwen4Suite loads the 35B past `BigModel`'s room guard (`Qwen4Load` directly): the gateway's model unloaded first, and
+  nothing else big running.
 - `Sampling` (greedy / temperature, top_k by argpartition, top_p by cumsum, categorical, seed); `Sampling.of(dir)`
   reads generation_config.json. Decode: `Session.next` builds and starts the next step BEFORE reading the current
   token (else no overlap: 13%); okm.c compiles mlx_lm's compiled functions (silu, swiglu, precise_swiglu,

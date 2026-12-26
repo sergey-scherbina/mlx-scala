@@ -460,8 +460,8 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
     guessed += tries
     taken += a
     if viaText then
-      if a < 2 then like = math.min(like * 2, Session.likeMost)
-      else if a == tries then like = Session.likeLeast
+      if a < 2 then like = math.min(math.max(like, Session.likeLeast / 2) * 2, Session.likeMost)
+      else if a >= tries / 2 then like = Session.likeCopying
     fedMore(in.take(a + 1))
     last = picks(a)
     val chosen = in.slice(1, a + 1) :+ last
@@ -673,8 +673,10 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
     if draftState != null then draftState.nn.close()
 
 object Session:
-  /** the last tokens a repeat must be like: at least, and at most after wrong guesses (doubled each time) */
+  /** the last tokens a repeat must be like: to begin, while the text is being copied (a word changed, the copy goes on
+   * three tokens after it), and at most, after wrong guesses (doubled each time) */
   @volatile var likeLeast: Int = 8
+  @volatile var likeCopying: Int = 3
   val likeMost = 32
   /** a repeat in the text of at least this many tokens is checked instead of the draft layer's guesses (0: never):
    * MLX_SCALA_LOOKUP_MIN, 6 */
