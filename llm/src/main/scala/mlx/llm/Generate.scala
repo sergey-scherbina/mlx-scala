@@ -423,9 +423,9 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
     val m = pendingT.nn.dim(1)
     var kept = 0
     // A LONG REPEAT in the text (an edit that copies the file, a quoted block) is checked instead of the draft layer's
-    // guesses: `Session.lookupMin` tokens or more follow the last tokens where they were before. The pairs pending stay
-    // for the draft layer, which takes them with its next round
-    val copy = if Session.lookupMin > 0 then lookup(Session.lookupMax) else Array.empty[Int]
+    // guesses: `Session.lookupMin` tokens or more follow the last `like` ones where they were before. The pairs pending
+    // stay for the draft layer, which takes them with its next round
+    val copy = if Session.lookupMin > 0 then repeated(Session.lookupMax) else Array.empty[Int]
     val viaText = Session.lookupMin > 0 && copy.length >= Session.lookupMin
     val tries = if viaText then copy.length else drafts
     val input = if viaText then ints(last +: copy, 1, tries + 1)(using carry) else Scope(carry) {
@@ -459,6 +459,9 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
     passes += 1
     guessed += tries
     taken += a
+    if viaText then
+      if a < 2 then like = math.min(like * 2, Session.likeMost)
+      else if a == tries then like = Session.likeLeast
     fedMore(in.take(a + 1))
     last = picks(a)
     val chosen = in.slice(1, a + 1) :+ last
@@ -532,6 +535,22 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
       while j >= 0 && !(text(j) == a && text(j + 1) == b) do j -= 1
       j >= 0
     }
+
+  // how many of the last tokens a place in the text must repeat for what followed there to be guessed: in a long text
+  // two or three are somewhere before nearly always, and what followed is wrong — a pass of nine tokens for one
+  private var like = Session.likeLeast
+  /** what followed the place most like the text's end (the later of equals), `k` at most; none below `like` */
+  private def repeated(k: Int): Array[Int] =
+    val n = text.length
+    var best = like - 1
+    var at = -1
+    var j = n - 1 - Session.lookupMin
+    while j >= like - 1 && best < Session.likeMost do
+      var i = 0
+      while i < Session.likeMost && i <= j && text(j - i) == text(n - 1 - i) do i += 1
+      if i > best then { best = i; at = j }
+      j -= 1
+    if at < 0 then Array.empty else text.slice(at + 1, math.min(at + 1 + k, n)).toArray
 
   /** what followed the text's last three (else two) tokens where they were last before, `k` at most */
   private def lookup(k: Int): Array[Int] = scala.util.boundary {
@@ -654,6 +673,9 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
     if draftState != null then draftState.nn.close()
 
 object Session:
+  /** the last tokens a repeat must be like: at least, and at most after wrong guesses (doubled each time) */
+  @volatile var likeLeast: Int = 4
+  val likeMost = 32
   /** a repeat in the text of at least this many tokens is checked instead of the draft layer's guesses (0: never):
    * MLX_SCALA_LOOKUP_MIN, 6 */
   @volatile var lookupMin: Int = sys.env.get("MLX_SCALA_LOOKUP_MIN").flatMap(_.toIntOption).getOrElse(6)

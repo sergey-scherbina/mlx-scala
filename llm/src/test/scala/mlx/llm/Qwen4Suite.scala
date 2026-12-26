@@ -288,6 +288,14 @@ class Qwen4Suite extends munit.FunSuite:
     assert(restored.rewind(cp, 0))
     val again = m.logitsAll(feed, restored).toFloats
     assertEquals(again.toVector, before.toVector)
+    // back INTO a pass: two of its three tokens kept, what comes next as if they alone had been fed
+    val (some, two) = (m.restore(snap), m.restore(snap))
+    val at = some.checkpoint()
+    m.logitsAll(feed, some).eval()
+    assert(some.rewind(at, 2), "gone back into the pass exactly")
+    at.close()
+    m.logitsAll(mlx.Mlx.ints(Array(220, 17), 1, 2), two).eval()
+    assertEquals(continueFrom(some), continueFrom(two))
   }
 
   test("the drift is the kernels' (printed): fed one token at a time, layers 0..2 are closer to mlx_vlm's (whose prefill runs each row alone)") {

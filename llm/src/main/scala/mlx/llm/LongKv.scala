@@ -26,7 +26,11 @@ final class LongKv(kvHeads: Int, headDim: Int, snapBits: Int = 0) extends Model.
       if at <= h then
         putTail(null)
         if at < h then putHistory(cut(history.nn, at))
-      else putTail(cut(tail.nn, at - h))
+      else // computed with the next step, as `add`'s: a round of drafts comes here
+        val t = tail.nn
+        given Scope = scope
+        def one(a: Arr) = slice(a, Seq(0, 0, 0, 0), Seq(1, kvHeads, at - h, headDim))
+        putTail((one(t._1), one(t._2)))
 
   private def cut(p: (Arr, Arr), n: Int): (Arr, Arr) | Null =
     def one(a: Arr) = Scope(scope)(contiguous(slice(a, Seq(0, 0, 0, 0), Seq(1, kvHeads, n, headDim))).eval())
@@ -41,7 +45,10 @@ final class LongKv(kvHeads: Int, headDim: Int, snapBits: Int = 0) extends Model.
     val whole = n > LongKv.few || held(tail) + n > LongKv.tailMost
     val before = (if whole then Seq(history, tail) else Seq(tail)).filter(_ != null).map(_.nn)
     def joined(of: ((Arr, Arr)) => Arr, x: Arr) =
-      Qwen4.kept(if before.isEmpty then contiguous(x) else concatenate(before.map(of) :+ x, 2), n).moveTo(scope)
+      val a = if before.isEmpty then contiguous(x) else concatenate(before.map(of) :+ x, 2)
+      // a prompt's chunk is computed here; a decode step's with the step that reads it: started by itself, two arrays
+      // a layer, it cost the GPU a command buffer each
+      (if n > LongKv.few then a.eval() else a).moveTo(scope)
     val p = (joined(_._1, k), joined(_._2, v))
     if whole then { putHistory(p); putTail(null) } else putTail(p)
 

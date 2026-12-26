@@ -199,8 +199,9 @@ object Qwen4:
         index.map((i, x) => s"$i.idx.count" -> x.count.toString)
   /** where a state was: the KV caches' offsets, the linear states' snapshots; the PLE's and indexers' snapshots */
   final class Place(val at: Vector[Int | LinearState.Snap], val ple: Map[Int, PleState.Snap],
-      val index: Map[Int, IndexState.Snap]) extends Model.Checkpoint:
+      val index: Map[Int, IndexState.Snap], state: Qwen4State) extends Model.Checkpoint:
     def close(): Unit =
+      state.stopRecording()
       at.foreach { case l: LinearState.Snap => l.close(); case _ => () }
       ple.values.foreach(_.close())
       index.values.foreach(_.close())
@@ -218,6 +219,8 @@ object Qwen4:
    * on the whole pass so far, so a wait here, a layer and a row each, had the CPU and the GPU take turns (66% of the
    * MLX thread's time was in it). A prompt's chunk (`n` tokens) waits: with several layers in flight it holds more */
   @volatile var ahead = !sys.env.get("MLX_SCALA_AHEAD").contains("0")
+  /** a pass of guesses gone back into exactly (each position's state recorded); off: the kept tokens fed again */
+  @volatile var exactRewind = true
   private[llm] def kept(a: Arr, n: Int): Arr = if ahead && n <= 8 then a.evalAsync() else a.eval()
   /** query heads of one KV head a Qsa threadgroup serves: K and V once for all of them (2 is the measured best) */
   @volatile var qsaHeads = 2
@@ -238,6 +241,28 @@ final class PleState(history: Array[Int]):
   val scope = new Scope
   var tokens: Array[Int] = history
   var window: Arr | Null = null
+  /** guesses being checked: a pass keeps its inputs, to go back to after any of its positions (`backTo`) */
+  var recording = false
+  private var input: Arr | Null = null
+  private var before, ids = Array.empty[Int]
+  /** a pass over `ids` after the tokens `before`; `input`: the window before it and the pass's own positions */
+  def record(before: Array[Int], ids: Array[Int], input: Arr): Unit =
+    forget()
+    this.before = before
+    this.ids = ids
+    this.input = input.moveTo(scope)
+  def recorded: Boolean = input != null
+  /** back to after `keep` of the pass's positions */
+  def backTo(keep: Int): Unit =
+    val (w0, in) = (window, input.nn)
+    val width = in.dim(1) - ids.length
+    window = Scope(scope)(Mlx.contiguous(Mlx.slice(in, Seq(0, keep, 0), Seq(1, keep + width, in.dim(2)))))
+    tokens = (before ++ ids.take(keep)).takeRight(before.length)
+    if w0 != null then scope.release(w0.nn)
+    forget()
+  def forget(): Unit =
+    if input != null then scope.release(input.nn)
+    input = null
   def bytes: Long = if window == null then 0L else window.nn.nbytes
   def snapshot(): PleState.Snap =
     val sc = new Scope
@@ -279,12 +304,12 @@ final class IndexState:
     given Scope = scope
     if raw != null && raw.nn.dim(1) > len then
       val old = raw.nn
-      raw = contiguous(slice(old, Seq(0, 0, 0), Seq(1, len, old.dim(2)))).eval()
+      raw = slice(old, Seq(0, 0, 0), Seq(1, len, old.dim(2)))   // computed with the next step, which adds to it
       scope.release(old)
     val whole = len / ratio
     if blocks != null && count > whole then
       val old = blocks.nn
-      blocks = if whole == 0 then null else contiguous(slice(old, Seq(0, 0, 0, 0), Seq(1, 1, whole, old.dim(3)))).eval()
+      blocks = if whole == 0 then null else slice(old, Seq(0, 0, 0, 0), Seq(1, 1, whole, old.dim(3)))
       scope.release(old)
       count = whole
   def close(): Unit = scope.close()
@@ -298,7 +323,7 @@ object IndexState:
 
 /** Qwen4's state: a layer's cache (linear state or KV) and each PLE and indexer layer's */
 final class Qwen4State(val caches: Vector[LinearState | LongKv], val ple: Map[Int, PleState],
-    val index: Map[Int, IndexState]) extends Model.State:
+    val index: Map[Int, IndexState], ratio: Int) extends Model.State:
   def close(): Unit =
     caches.foreach { case c: LongKv => c.close(); case l: LinearState => l.close() }
     ple.values.foreach(_.close())
@@ -311,20 +336,32 @@ final class Qwen4State(val caches: Vector[LinearState | LongKv], val ple: Map[In
     caches.map { case c: LongKv => c.snapshot(); case l: LinearState => l.snapshot() },
     ple.view.mapValues(_.snapshot()).toMap, index.view.mapValues(_.snapshot()).toMap)
   // where it is now: the KV caches' offsets, the recurrent, PLE and indexer states as they are (held: arrays do not
-  // change). Nothing records each step's state, so a rewind is to the checkpoint itself: the caller feeds the kept again
-  def checkpoint(): Model.Checkpoint = Qwen4.Place(
+  // change). From here a pass of several tokens is recorded (each position's state), to go back to any of them: a
+  // guess not taken costs no second pass
+  def checkpoint(): Model.Checkpoint =
+    caches.foreach { case l: LinearState => l.recording = true; case _ => () }
+    ple.values.foreach(_.recording = true)
+    Qwen4.Place(
     caches.map { case c: LongKv => c.offset; case l: LinearState => l.snapshot() },
-    ple.view.mapValues(_.snapshot()).toMap, index.view.mapValues(_.snapshot()).toMap)
+      ple.view.mapValues(_.snapshot()).toMap, index.view.mapValues(_.snapshot()).toMap, this)
   def rewind(c: Model.Checkpoint, keep: Int): Boolean =
     val place = c.asInstanceOf[Qwen4.Place]
+    val exact = Qwen4.exactRewind && keep > 0 && ple.values.forall(_.recorded) &&
+      caches.forall { case l: LinearState => l.recorded; case _ => true }
+    val sc = new Scope
+    given Scope = sc
     caches.zip(place.at).foreach {
-      case (k: LongKv, o: Int) => k.offset = o
-      case (l: LinearState, snap: LinearState.Snap) => l.rewind(snap)
+      case (k: LongKv, o: Int) => k.offset = if exact then o + keep else o
+      case (l: LinearState, snap: LinearState.Snap) => if exact then l.backTo(keep - 1) else l.rewind(snap)
       case _ => sys.error("a checkpoint of another state")
     }
-    ple.foreach((i, p) => p.restore(place.ple(i)))
-    index.foreach((i, x) => x.restore(place.index(i)))
-    keep == 0
+    ple.foreach((i, p) => if exact then p.backTo(keep) else p.restore(place.ple(i)))
+    index.foreach((i, x) => if exact then x.truncate(offset, ratio) else x.restore(place.index(i)))
+    sc.close()
+    exact || keep == 0
+  private[llm] def stopRecording(): Unit =
+    caches.foreach { case l: LinearState => l.recording = false; l.forget(); case _ => () }
+    ple.values.foreach { p => p.recording = false; p.forget() }
 
 /** Qwen4-35B-A3B on MLX, in the pieces SPRINT.md checks one by one against mlx_vlm's qwen4_exp: the residual a
  * stream of `hcCount` copies mixed by hyper-connections, a layer = (attention or linear) then the experts, each
@@ -579,8 +616,9 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
     def apply(x: Arr, ids: Array[Int], st: PleState)(using Scope): Arr =
       val n = x.dim(1)
       val dt = x.dtype
-      val picked = NGram.rows(config, index, st.tokens, ids, ngramEos)
-      st.tokens = (st.tokens ++ ids).takeRight(ngramSize - 1)
+      val before = st.tokens
+      val picked = NGram.rows(config, index, before, ids, ngramEos)
+      st.tokens = (before ++ ids).takeRight(ngramSize - 1)
       val emb = reshape(lookup(picked.flatten), 1, n, pleDim)
       val keys = groupNorm(keyProj(emb), normKey)
       val values = valueProj(emb)
@@ -600,6 +638,7 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
       st.window = Qwen4.kept(contiguous(slice(input, Seq(0, n, 0), Seq(1, n + keep, streamDim))), n).moveTo(st.scope)
       if window0 != null then st.scope.release(window0.nn)
       val c = silu(conv1d(input, conv, dilation = ngramSize, groups = streamDim))
+      if st.recording && n > 1 then st.record(before, ids, input)
       add(gated, c)
 
   private val ples: Map[Int, Ple] = (0 until layers).filter(config.hasPle)
@@ -693,11 +732,17 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
       else st.state.nn
     require(linearKeyDim == 128 && linearValueDim % 8 == 0, "the packed delta-rule kernel: Dk 128")
     val stateShape = Seq(1, linearValueHeads, linearValueDim, linearKeyDim)
-    val outs = Qwen35.deltaRulePacked(Seq(q, k, v, g, beta, state, int(n)),
-      Seq(Seq(1, n, linearValueHeads, linearValueDim), stateShape), Seq(dt, Dtype.Float32),
+    // guesses checked (the state recording): each position's state kept too, to go back to
+    val steps = st.recording && n > 1
+    val outs = (if steps then Qwen35.deltaRulePackedSteps else Qwen35.deltaRulePacked)(
+      Seq(q, k, v, g, beta, state, int(n)),
+      Seq(Seq(1, n, linearValueHeads, linearValueDim), stateShape) ++
+        (if steps then Seq(1 +: n +: stateShape.tail) else Nil),
+      Seq(dt, Dtype.Float32) ++ (if steps then Seq(Dtype.Float32) else Nil),
       (32, linearValueDim / 8, linearValueHeads), (32, 2, 1), Seq("InT" -> dt, "StT" -> Dtype.Float32,
       "Dk" -> linearKeyDim, "Dv" -> linearValueDim, "Hk" -> linearKeyHeads, "Hv" -> linearValueHeads))
     st.keep(keep, outs(1))
+    if steps then st.record(outs(2), input, convKernel)
     val y = outs(0)
     // the gated norm, in float32: norm(y) · sigmoid(z)
     val gated = astype(multiply(astype(rmsNorm(y, l.gNorm, eps), Dtype.Float32), sigmoid(astype(z, Dtype.Float32))), dt)
@@ -1077,7 +1122,7 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
   def newState(): Qwen4State = Qwen4State(
     blocks.map(l => if l.linear then LinearState() else LongKv(kvHeads, headDim, Qwen4.kvSnapBits)),
     ples.keys.map(i => i -> PleState(Array.fill(ngramSize - 1)(ngramEos))).toMap,
-    blocks.filterNot(_.linear).map(l => l.i -> IndexState()).toMap)
+    blocks.filterNot(_.linear).map(l => l.i -> IndexState()).toMap, indexerCompress)
 
   /** the final mixer of the streams: [1, n, H] */
   def mixed(x: Arr)(using Scope): Arr = mixer(x)._1
