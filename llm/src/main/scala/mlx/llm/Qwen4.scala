@@ -214,6 +214,11 @@ object Qwen4:
    * of the gather and the mask. OFF unless MLX_SCALA_QSA=1: on a 12k-token prompt it gave another first token than
    * mlx_vlm (1919 for 2064, Qwen4Suite), the gather path the same one */
   @volatile var qsaKernel = sys.env.get("MLX_SCALA_QSA").contains("1")
+  /** A STATE KEPT BY A DECODE STEP (an indexer's raw keys and blocks, a PLE window) is started, not waited for: it hangs
+   * on the whole pass so far, so a wait here, a layer and a row each, had the CPU and the GPU take turns (66% of the
+   * MLX thread's time was in it). A prompt's chunk (`n` tokens) waits: with several layers in flight it holds more */
+  @volatile var ahead = !sys.env.get("MLX_SCALA_AHEAD").contains("0")
+  private[llm] def kept(a: Arr, n: Int): Arr = if ahead && n <= 8 then a.evalAsync() else a.eval()
   /** query heads of one KV head a Qsa threadgroup serves: K and V once for all of them (2 is the measured best) */
   @volatile var qsaHeads = 2
   /** queries per gathered group */
@@ -591,7 +596,7 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
       val pad = if st.window == null then zeros(Seq(1, keep, streamDim), dt) else st.window.nn
       val input = concatenate(Seq(pad, normed), 1)
       val window0 = st.window
-      st.window = contiguous(slice(input, Seq(0, n, 0), Seq(1, n + keep, streamDim))).eval().moveTo(st.scope)
+      st.window = Qwen4.kept(contiguous(slice(input, Seq(0, n, 0), Seq(1, n + keep, streamDim))), n).moveTo(st.scope)
       if window0 != null then st.scope.release(window0.nn)
       val c = silu(conv1d(input, conv, dilation = ngramSize, groups = streamDim))
       add(gated, c)
@@ -766,7 +771,8 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
         raw.dtype)
       val fresh = rope(reshape(headNorm(mean, l.indexKNorm), 1, 1, m, d), ropeDims, false, ropeTheta, ratio.toFloat, from)
       val blocks0 = idx.blocks
-      idx.blocks = (if blocks0 == null then fresh else concatenate(Seq(blocks0.nn, fresh), 2)).eval().moveTo(idx.scope)
+      idx.blocks = Qwen4.kept(if blocks0 == null then fresh else concatenate(Seq(blocks0.nn, fresh), 2), n)
+        .moveTo(idx.scope)
       if blocks0 != null then idx.scope.release(blocks0.nn)
       idx.count = complete
     val query = rope(transpose(headNorm(slice(qk, Seq(0, 0, 0, 0), Seq(1, n, indexerHeads, d)), l.indexQNorm), 0, 2, 1, 3),
@@ -900,7 +906,7 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
       Seq(0, 0, indexerHeads, 0), Seq(1, n, indexerHeads + indexerKvHeads, indexerHeadDim)), 1, n, indexerHeadDim)
     stage("idx raw") {
       val raw0 = idx.raw
-      idx.raw = (if raw0 == null then rawNew else concatenate(Seq(raw0.nn, rawNew), 1)).eval().moveTo(idx.scope)
+      idx.raw = Qwen4.kept(if raw0 == null then rawNew else concatenate(Seq(raw0.nn, rawNew), 1), n).moveTo(idx.scope)
       if raw0 != null then idx.scope.release(raw0.nn)
       idx.raw.nn
     }
@@ -947,7 +953,7 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
       val rawNew = reshape(slice(rowOf(rawAll, r), Seq(0, 0, indexerHeads, 0),
         Seq(1, n, indexerHeads + indexerKvHeads, indexerHeadDim)), 1, n, indexerHeadDim)
       val raw0 = idx.raw
-      idx.raw = (if raw0 == null then rawNew else concatenate(Seq(raw0.nn, rawNew), 1)).eval().moveTo(idx.scope)
+      idx.raw = Qwen4.kept(if raw0 == null then rawNew else concatenate(Seq(raw0.nn, rawNew), 1), n).moveTo(idx.scope)
       if raw0 != null then idx.scope.release(raw0.nn)
       val qg = rowOf(qgAll, r)
       val q = slice(qg, Seq(0, 0, 0, 0), Seq(1, n, heads, headDim))
