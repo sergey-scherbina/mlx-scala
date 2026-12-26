@@ -134,8 +134,8 @@ class BatchJoinSuite extends munit.FunSuite:
       assert(batch.rounds > 0 && batch.stepped.toDouble / batch.rounds > 1.5)
       model.close()
 
-/** A SESSION ALONE AGAIN after a batch: its guesses come back (the model's drafts do not: the draft layer's state
- * fell behind while the tokens were fed plainly) */
+/** A SESSION ALONE AGAIN after a batch: its guesses come back, and the model's own drafts (`Session.draftsBack`);
+ * a session begun beside another drafts once it is alone */
 class BatchAloneSuite extends munit.FunSuite:
   override val munitTimeout = scala.concurrent.duration.Duration(10, "min")
   test("mlx-community/Qwen3-0.6B-4bit: the guesses come back when the other session ends"):
@@ -157,6 +157,39 @@ class BatchAloneSuite extends munit.FunSuite:
     // a's ready tokens first (the rounds with b stepped it too), then a round alone: the guesses back
     for _ <- 0 until 20 do a.next()
     assert(a.checkingNow, "a guesses again once alone")
+    model.close()
+
+  test("mlx-community/Qwen3.5-4B-MLX-4bit: the drafts come back, and come to a session begun beside another"):
+    val dir = Models.snapshot("mlx-community/Qwen3.5-4B-MLX-4bit")
+    assume(dir.isDefined, "mlx-community/Qwen3.5-4B-MLX-4bit is not in the HuggingFace cache")
+    val chat = Chat.load(dir.get)
+    val model = Model.load(dir.get, mapped = true)
+    val d = model.newDraft()
+    assume(d != null, "no draft layer: mtpFetch")
+    d.nn.close()
+    def ask(of: String) = chat.ask(s"Write a numbered list of ten facts about $of.", Map("enable_thinking" -> false))
+    def left(s: Session) = Iterator.continually(s.next()).takeWhile(_.isDefined).flatten.toVector
+    val alone = Seq("the Moon", "Mars").map(x => left(Session(model, ask(x), 100, chat.stops)))
+    val batch = Batch(model)
+    val a = Session(model, ask("the Moon"), 100, chat.stops, drafts = 2, batch = batch)
+    val headA = Vector.fill(10)(a.next()).flatten
+    assert(a.draftingNow, "a drafts alone")
+    val b = Session(model, ask("Mars"), 100, chat.stops, drafts = 2, batch = batch)
+    val beside = Vector.fill(15)((b.next(), a.next()))
+    assert(!a.draftingNow && !b.draftingNow, "both plain beside each other")
+    assert(batch.stepped > batch.rounds, "stepped together")
+    val takenA = a.taken
+    val gotA = headA ++ beside.flatMap(_._2) ++ left(a)
+    a.close()
+    val gotB = beside.flatMap(_._1) ++ Vector.fill(10)(b.next()).flatten
+    assert(b.draftingNow, "b drafts once alone")
+    val allB = gotB ++ left(b)
+    assert(b.taken > 0, "b's drafts are taken")
+    for (got, ref, name) <- Seq((gotA, alone(0), "a"), (allB, alone(1), "b")) do
+      val same = got.zip(ref).takeWhile(_ == _).length
+      println(s"$name: ${got.length} tokens (alone ${ref.length}), the same first $same; a's drafts taken before: $takenA")
+      assert(same >= 25, s"$name parts at $same")
+      assert(math.abs(got.length - ref.length) <= 100 - same, s"$name lost or doubled tokens")
     model.close()
 
 /** THE PROMPT IN CHUNKS (`prefillStep`): fed 61 tokens a call, the same greedy tokens as fed whole; and fed while

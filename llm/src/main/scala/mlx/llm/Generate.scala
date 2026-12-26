@@ -68,12 +68,14 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
   // (`last`), not yet fed to the model
   private val draftState: Model.Draft | Null =
     if drafts > 0 && !sampling.penalizes && port == null then model.newDraft() else null
-  private var drafting = draftState != null
+  // not while others decode: their batch is plain; the drafts come once this session is alone (`draftsBack`)
+  private var drafting = draftState != null && !crowded
+  private def crowded: Boolean = batch != null && batch.nn.crowded(this)
   private var pendingH: Arr | Null = null
   private var pendingT: Arr | Null = null
   private var last = 0
   // guesses checked: the text so far, the tokens made and not yet given
-  private var checking = guesses > 0 && !sampling.penalizes && port == null && !drafting
+  private var checking = guesses > 0 && !sampling.penalizes && port == null && draftState == null
   // GUESSES UNDER A PORT (alone): a guess taken where the model's pick is it AND the port allows it there — greedy's
   // own choice under the mask; a draw, rejection sampling's first try. Not `checking`: the batch knows it as a port
   private val portGuesses = guesses > 0 && !sampling.penalizes && port != null && !drafting
@@ -284,6 +286,11 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
           pendingH = Scope(carry)(model.hiddenStates(input, state.nn, all = false))
           y = Scope(carry)(sampling.pick(model.head(pendingH.nn)))
         carry.release(input)
+      // the drafts go when others decode beside it, and are back when it is alone again
+      if draftState != null && made > 0 then
+        if drafting && crowded then goPlain()
+        else if !drafting && !crowded then draftsBack()
+      if ready.nonEmpty then return give(ready.dequeue())
       if drafting then
         if made == 0 then
           // the first token: the prompt's pick, its hidden state pending
@@ -545,9 +552,29 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
   private[llm] def done: Boolean = finished
   /** whether guesses are on now (a batch turns them off; alone again, back on) */
   private[llm] def checkingNow: Boolean = checking
+  /** whether the model's own drafts are on now (a batch turns them off; alone again, back on) */
+  private[llm] def draftingNow: Boolean = drafting
   /** whether the guesses were on before a batch turned them off */
   private var wasChecking = false
-  /** TURNED PLAIN for a batch (one-way for the drafts): no more guesses, no more drafts. Guessing leaves a session plain
+  /** THE DRAFTS BACK: the pending pick read and fed, the streams it gives and the pick after it the first pair of the
+   * draft layer. What was decoded plainly it never saw: a gap in its context, so it guesses worse for a while; the
+   * tokens are the model's own, every guess is checked */
+  private def draftsBack(): Unit =
+    if y != null && !due && made + 2 < maxTokens then
+      val token = y.nn.itemInt
+      if !stops(token) then
+        carry.release(y.nn)
+        y = null
+        val input = Scope(carry)(ints(Array(token), 1, 1))
+        pendingH = Scope(carry)(model.hiddenStates(input, state.nn, all = false))
+        last = Scope(carry)(sampling.pick(model.head(pendingH.nn))).itemInt
+        carry.release(input)
+        fedMore(Array(token))
+        pendingT = ints(Array(last), 1, 1)(using carry)
+        ready ++= Seq(token, last)
+        text ++= Seq(token, last)
+        drafting = true
+  /** TURNED PLAIN for a batch: no more guesses, no more drafts. Guessing leaves a session plain
    * after each step already (its pick pending, all before it fed); drafting leaves its chosen token (`last`) not yet
    * fed — fed now by a step, the pick after it pending, the draft layer left (closed with the session) */
   private[llm] def goPlain(): Unit =
@@ -564,7 +591,7 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
             fedMore(Array(last))
           else due = true
   /** TURNED BACK to its own passes when it is alone again: the guesses (their state is the text: nothing to catch up
-   * with); the model's drafts not (the draft layer's state fell behind the tokens fed plainly while it was off) */
+   * with); the model's drafts come back by themselves (`draftsBack`) */
   private[llm] def goSpec(): Unit =
     if !finished && port == null && wasChecking then checking = true
   private[llm] def member: Boolean =
@@ -607,6 +634,7 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
     y = next
     carry.release(current)
     ready += token
+    text += token
     if next != null then fedMore(Array(token))
     if next == null || stops(token) then due = true
 
