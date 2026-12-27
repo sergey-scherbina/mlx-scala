@@ -69,6 +69,10 @@ Apple's MLX from Scala 3 on two platforms, one model code: the JVM through FFM (
   The hyper-connections' norm and mix one kernel each (`HyperKernels`): 18.5-18.6 -> 17.7-18.2 s. Chunks of 1024 and
   2048 tokens (`Qwen4.chunk`): no faster, 2048 once put 15 GB of weights out. Rest 30 s before each run: a warm machine
   reads a third slower, and the difference drowns.
+  THE EXPERTS (`moeBench`, `moeMapped`, a layer and 512 tokens): the three products 4.3 ms, 5 s of a 14.7k prompt's 18;
+  with one expert for all rows, so nothing gathered, they would be 2.7. On weights mapped from the file as on a copy, on
+  twelve layers in turn as on one. Tried and left out: the results put back and summed by one kernel, 0.6 -> 0.1 ms
+  apart, 18.3 -> 18.1 s in the model (noise).
 - `IndexState`'s raw keys lie as `LongKv`'s positions do, a history and a tail (12 MB a layer at 46k tokens were made
   anew each token): 46k context 51.7-53.3 -> 53.3-55.3 tok/s, three runs a build alternated, short answers 81 in both.
 - MLX's peak of 35.3 GB is the LOADING: the files mapped whole (35.2 GB) with the n-gram tables, which stay on disk.
