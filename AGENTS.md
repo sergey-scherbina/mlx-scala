@@ -133,3 +133,13 @@ on Native (`withEmbedResources`). Lines of code at most 120 characters.
 - KEPT WARM (2026-12-22): `Model.resident` (the weights but a mixture's mapped experts, plus the hot experts' buffers)
   and `Model.touch` (a sum each, 64 to an evaluation) read a model's own memory back; `PrefixCache.touch(n)` its
   newest snapshots, order kept. okay-mlx's idle gateway calls them (TouchSuite).
+
+## symdex (2026-12-28)
+
+- Who calls, implements or uses a symbol, and which tests to run after a change: ask symdex, not grep: it
+  knows unqualified calls, overloads and dispatch. Text, comments, JSON, scripts: grep. MCP `symdex`, or
+  `~/.symdex/current/symdex/bin/symdex` with `references query=Port callers=true`,
+  `query 'goal=tests_for(@Port, T)'`.
+- The index follows the last JVM compile of THIS checkout (a worktree needs its own):
+  `sbt llmJVM/Test/compile mlxJVM/Test/compile`.
+  The MCP entry is each machine's own: `claude mcp add -s local symdex -- <symdex> serve --root <checkout> --lean`.
