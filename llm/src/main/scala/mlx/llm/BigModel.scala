@@ -71,15 +71,28 @@ object BigModel:
     else if room >= 0 && room < need then Some(f"room ${room / 1e9}%.1f GB, needed ${need / 1e9}%.1f GB")
     else None
 
-  /** the weights an INTERACTIVE process of another model holds by the lock (its label a model's directory), bytes: the
+  /** the weights in memory of the model an INTERACTIVE process holds by the lock (its label the directory), bytes: the
    * OS counts their mapped pages as room, but a batch load that takes it pages the gateway's model out */
   def heldByOthers(label: String): Long =
     lines.map(_.split(" ", 3)).filter(p => p.length == 3 && p(1) == "interactive" && p(2) != label)
       .filter(p => p(0).toLongOption.exists(q => q != pid && alive(q)))
-      .map(p => try bytes(Path.of(p(2))) catch case _: Exception => 0L).sum
+      .map(p => try inMemory(Path.of(p(2))) catch case _: Exception => 0L).sum
+
+  /** what of a directory's weights is in memory now, bytes: what the OS counts as room and a batch load would push
+   * out. A gateway may keep a part of its files out of memory (Qwen4: 22 GB in of 35), and that part is nobody's; a
+   * file it is not told of counts whole */
+  private def inMemory(dir: Path): Long =
+    Files.list(dir).toArray.map(_.asInstanceOf[Path]).filter(_.toString.endsWith(".safetensors")).map(_.toRealPath())
+      .map(p => { val in = mlx.Mlx.resident(p.toString); if in < 0 then Files.size(p) else in }).sum
 
   /** room less what is held, not below 0 (-1, not told, stays) */
   def less(room: Long, held: Long): Long = if room < 0 then room else math.max(0L, room - held)
+
+  /** the room without the pages held: they are among the FILES' pages of it, never among the unused. While the gateway
+   * generates its weights are wired and in no part of the room (measured 2026-12-28: 18.1 GB of them in memory, room
+   * 1.8 GB), so nothing is taken off the unused for them; between requests they are files' pages again */
+  def without(room: Long, unused: Long, held: Long): Long =
+    if room < 0 || unused < 0 then less(room, held) else math.min(room, unused) + math.max(0L, room - unused - held)
 
   private def roomChecked: Boolean =
     !interactive && !sys.env.get("MLX_SCALA_ROOM_CHECK").orElse(sys.props.get("mlx.scala.room.check")).contains("off")
@@ -102,8 +115,10 @@ object BigModel:
     if roomChecked then
       roomFor(label, wait, () =>
         val held = if interactiveLately then heldByOthers(label) else 0L
-        short(less(mlx.Mlx.memoryRoom, held), mlx.Mlx.memoryPressure, weights + reserve).map(w =>
-          if held > 0 then f"$w, the interactive gateway's model of ${held / 1e9}%.1f GB not counted (used lately)"
+        val room = without(mlx.Mlx.memoryRoom, mlx.Mlx.memoryUnused, held)
+        short(room, mlx.Mlx.memoryPressure, weights + reserve).map(w =>
+          if held > 0 then
+            f"$w, the interactive gateway's model, ${held / 1e9}%.1f GB in memory, not counted (used lately)"
           else w))
     if sys.env.get("MLX_SCALA_BIG_LOCK").contains("off") || weights < limit then none
     else

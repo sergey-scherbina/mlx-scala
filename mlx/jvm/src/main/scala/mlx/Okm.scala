@@ -113,6 +113,9 @@ private[mlx] object Okm:
   private val hPressure = fn("okm_memory_pressure", I)
   private val hFreePercent = fn("okm_memory_free_percent", I)
   private val hRoom = fn("okm_memory_room", J)
+  // an older libokm has no such functions: not told then (-1)
+  private lazy val hUnused = Option.when(lib.find("okm_memory_unused").isPresent)(fn("okm_memory_unused", J))
+  private lazy val hResident = Option.when(lib.find("okm_resident").isPresent)(fn("okm_resident", J, J))
   private val hOpenFd = fn("okm_open_fd", I, J)
   private val hCloseFd = fn("okm_close_fd", I, I)
   private val hReadInto = fn("okm_read_into", I, I, J, J, J, J)
@@ -342,6 +345,15 @@ private[mlx] object Okm:
   def memoryPressure(): Int = hPressure.invokeExact()
   def memoryFreePercent(): Int = hFreePercent.invokeExact()
   def memoryRoom(): Long = hRoom.invokeExact()
+  def memoryUnused(): Long = hUnused.fold(-1L) { h =>
+    val r: Long = h.invokeExact()
+    r }
+  def resident(path: String): Long = hResident.fold(-1L) { h =>
+    val arena = Arena.ofConfined()
+    try
+      val r: Long = h.invokeExact(arena.allocateFrom(path).address())
+      r
+    finally arena.close() }
   def buffer(shape: Array[Int], dtype: Int): Long = hBuffer.invokeExact(ints(0, shape), shape.length, dtype)
   def openFd(path: String): Int =
     val arena = Arena.ofConfined()

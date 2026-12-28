@@ -297,6 +297,10 @@ object Mlx:
   /** the room a mapped file's pages have: free, speculative and file-backed pages (the OS's cache), bytes — a mapped
    * model larger than this pages in and out (the pressure may still say normal: others' memory compressed) */
   def memoryRoom: Long = Okm.memoryRoom()
+  /** the part of `memoryRoom` nobody uses: free and speculative pages; the rest of it is files' pages (-1: not told) */
+  def memoryUnused: Long = Okm.memoryUnused()
+  /** the bytes of a file that are in memory now, whoever mapped it (-1: not told) */
+  def resident(path: String): Long = Okm.resident(path)
   /** the buffers MLX keeps for reuse freed: after a model is closed, its memory given back */
   def clearCache(): Unit = check(Okm.clearCache())
   /** the bytes MLX keeps for reuse now (freed buffers, not given back) */

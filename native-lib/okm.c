@@ -1,6 +1,7 @@
 // okm: mlx-c flattened for foreign callers (the JVM's FFM, Scala Native). Every argument a pointer, an int or a float —
 // no struct by value: an array is its handle (mlx_array's ctx), an op returns the result's handle, NULL on an error
 // (okm_error() then says which). One GPU stream for every op.
+#include <sys/stat.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -488,6 +489,35 @@ long okm_memory_room(void) {
       sp = sysctl_int("vm.page_speculative_count"), ext = sysctl_int("vm.page_pageable_external_count");
   if (page < 0 || f < 0 || sp < 0 || ext < 0) return -1;
   return ((long)f + sp + ext) * page;
+}
+// of that room the pages nobody uses: free and speculative, bytes; the rest of it is files' pages
+long okm_memory_unused(void) {
+  int page = sysctl_int("hw.pagesize"), f = sysctl_int("vm.page_free_count"),
+      sp = sysctl_int("vm.page_speculative_count");
+  if (page < 0 || f < 0 || sp < 0) return -1;
+  return ((long)f + sp) * page;
+}
+// the bytes of a file that are in memory now (whoever mapped or read it), -1 when it cannot be told
+long okm_resident(const char* path) {
+  int fd = open(path, O_RDONLY);
+  if (fd < 0) return -1;
+  struct stat st;
+  long page = getpagesize(), in = 0;
+  if (fstat(fd, &st) != 0) { close(fd); return -1; }
+  if (st.st_size == 0) { close(fd); return 0; }
+  // mapped, never touched: asking brings no page in
+  char* at = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_SHARED, fd, 0);
+  close(fd);
+  if (at == MAP_FAILED) return -1;
+  char seen[16384];
+  for (long off = 0; off < st.st_size && in >= 0; off += (long)sizeof seen * page) {
+    long n = st.st_size - off, most = (long)sizeof seen * page;
+    if (n > most) n = most;
+    if (mincore(at + off, (size_t)n, seen) != 0) { in = -1; break; }
+    for (long i = 0; i < (n + page - 1) / page; i++) if (seen[i] & MINCORE_INCORE) in += page;
+  }
+  munmap(at, (size_t)st.st_size);
+  return in < 0 ? -1 : in > st.st_size ? st.st_size : in;
 }
 
 // AUTOGRAD: a function of arrays given as a callback — `fn(id, ins, nin, outs, maxout)` gets its inputs' handles
