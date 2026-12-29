@@ -412,6 +412,8 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
   // THE HOT EXPERTS NOW (as Qwen35's): a layer's few picks on its `slots` hottest experts in memory, the rest read from
   // the files as picked; changed in place (`reslot`) between steps — the rest of the model and its prefixes untouched
   @volatile private var hotExperts: Map[String, ExpertCache] = hotAtLoad
+  // a gradient taken now (`pleGradient`, on the MLX thread): the kernels with none give way to MLX's operations
+  private var differentiable = false
 
   /** the hot experts a layer now; 0: all of them, mapped */
   override def expertSlots: Int = hotExperts.values.headOption.map(_.slots).getOrElse(0)
@@ -545,7 +547,7 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
     private val inject: QLinear | Null = if combine then lin(s"$prefix.block_inject_weight") else null
     def apply(x: Arr)(using Scope): (Arr, Arr | Null) =
       val n = x.dim(1)
-      val fused = Qwen4.fusedHyper
+      val fused = Qwen4.fusedHyper && !differentiable
       val normed = if fused then HyperKernels.norm(x, norm, hcCount, eps) else groupNorm(x, norm)
       val flat = reshape(normed, 1, n, streamDim)
       val four = astype(scalar(hcCount.toFloat), x.dtype)
@@ -634,7 +636,25 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
       val distinct = rows.distinct
       val at = distinct.iterator.zip(reader.of(distinct).iterator).toMap
       for (r, j) <- rows.zipWithIndex do System.arraycopy(at(r), 0, out, j * rowWidth, rowWidth)
+      // the rows learned (`PleRows`): their change added as they are read
+      val learned = changes
+      if learned != null then
+        for (r, j) <- rows.zipWithIndex do
+          val c = learned.get(r)
+          if c != null then
+            var k = 0
+            while k < rowWidth do { out(j * rowWidth + k) += c(k); k += 1 }
       astype(floats(out, rows.length, rowWidth), Dtype.BFloat16)
+
+    /** the width of a row */
+    def width: Int = rowWidth
+
+    /** THE ROWS LEARNED (`PleRows`): row -> its change, added to the row as it is read; null: the table as it is */
+    @volatile var changes: java.util.Map[Long, Array[Float]] | Null = null
+
+    /** WHILE A GRADIENT IS TAKEN (`pleGradient`): each row's place in `learning._2` [m, width], float32 zeros added to
+     * the rows read, so their gradient is the rows' own */
+    var learning: (Map[Long, Int], Arr) | Null = null
 
     /** the rows of the tokens from..until of `prompt` read in the background */
     def foresee(prompt: Array[Int], from: Int, until: Int): Unit =
@@ -662,7 +682,13 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
       val before = st.tokens
       val picked = NGram.rows(config, index, before, ids, ngramEos)
       st.tokens = (before ++ ids).takeRight(ngramSize - 1)
-      val emb = reshape(lookup(picked.flatten), 1, n, pleDim)
+      val flat = picked.flatten
+      val read = reshape(lookup(flat), 1, n, pleDim)
+      val l = learning
+      val emb = if l == null then read else
+        val (place, p) = l
+        val extra = reshape(take(p, ints(flat.map(r => place(r)), flat.length), 0), 1, n, pleDim)
+        astype(add(astype(read, Dtype.Float32), extra), read.dtype)
       val keys = groupNorm(keyProj(emb), normKey)
       val values = valueProj(emb)
       val queries = groupNorm(x, normQuery)
@@ -777,16 +803,23 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
     val stateShape = Seq(1, linearValueHeads, linearValueDim, linearKeyDim)
     // guesses checked (the state recording): each position's state kept too, to go back to
     val steps = st.recording && n > 1
-    val outs = (if steps then Qwen35.deltaRulePackedSteps else Qwen35.deltaRulePacked)(
-      Seq(q, k, v, g, beta, state, int(n)),
-      Seq(Seq(1, n, linearValueHeads, linearValueDim), stateShape) ++
-        (if steps then Seq(1 +: n +: stateShape.tail) else Nil),
-      Seq(dt, Dtype.Float32) ++ (if steps then Seq(Dtype.Float32) else Nil),
-      (32, linearValueDim / 8, linearValueHeads), (32, 2, 1), Seq("InT" -> dt, "StT" -> Dtype.Float32,
-      "Dk" -> linearKeyDim, "Dv" -> linearValueDim, "Hk" -> linearKeyHeads, "Hv" -> linearValueHeads))
-    st.keep(keep, outs(1))
-    if steps then st.record(outs(2), input, convKernel)
-    val y = outs(0)
+    val y =
+      if differentiable then
+        // a gradient taken (`pleGradient`): the delta rule by ops — the kernel has none
+        val (y0, last) = Qwen35.deltaOps(q, k, v, g, beta, state, n, linearKeyHeads, linearValueHeads, linearKeyDim)
+        st.keep(keep, last)
+        y0
+      else
+        val outs = (if steps then Qwen35.deltaRulePackedSteps else Qwen35.deltaRulePacked)(
+          Seq(q, k, v, g, beta, state, int(n)),
+          Seq(Seq(1, n, linearValueHeads, linearValueDim), stateShape) ++
+            (if steps then Seq(1 +: n +: stateShape.tail) else Nil),
+          Seq(dt, Dtype.Float32) ++ (if steps then Seq(Dtype.Float32) else Nil),
+          (32, linearValueDim / 8, linearValueHeads), (32, 2, 1), Seq("InT" -> dt, "StT" -> Dtype.Float32,
+          "Dk" -> linearKeyDim, "Dv" -> linearValueDim, "Hk" -> linearKeyHeads, "Hv" -> linearValueHeads))
+        st.keep(keep, outs(1))
+        if steps then st.record(outs(2), input, convKernel)
+        outs(0)
     // the gated norm, in float32: norm(y) · sigmoid(z)
     val gated = astype(multiply(astype(rmsNorm(y, l.gNorm, eps), Dtype.Float32), sigmoid(astype(z, Dtype.Float32))), dt)
     l.out(reshape(gated, 1, n, valueDim))
@@ -1166,6 +1199,103 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
 
   /** the final mixer of the streams: [1, n, H] */
   def mixed(x: Arr)(using Scope): Arr = mixer(x)._1
+
+  // ---- THE N-GRAM TABLE'S ROWS LEARNED (`PleRows`): a text taught as changes of the rows its tokens read
+
+  /** the PLE layers (0-based) and the width of their rows */
+  def pleLayersWidth: (Vector[Int], Int) = (ples.keys.toVector.sorted, ples.values.headOption.fold(0)(_.width))
+
+  /** the rows each PLE layer reads for `ids` (from a fresh state), each once */
+  def pleRows(ids: Array[Int]): Map[Int, Array[Long]] =
+    ples.map((i, p) => i -> NGram.rows(config, p.index, Array.fill(ngramSize - 1)(ngramEos), ids, ngramEos).flatten
+      .distinct)
+
+  /** the changes of rows in force (by PLE layer; empty: the table as it is), to put on and take off as an adapter */
+  def pleChanges: Map[Int, java.util.Map[Long, Array[Float]]] =
+    ples.flatMap((i, p) => Option(p.changes).map(c => i -> c.nn))
+  def pleChanges_=(c: Map[Int, java.util.Map[Long, Array[Float]]]): Unit =
+    ples.foreach((i, p) => p.changes = c.getOrElse(i, null))
+
+  /** the mean cross-entropy of `ids`' tokens from `from` on, each predicted from those before: the logits [1, n, V] */
+  private def nll(logits: Arr, ids: Array[Int], from: Int)(using Scope): Arr =
+    val n = ids.length
+    val l = astype(logits, Dtype.Float32)
+    val pred = reshape(slice(l, Seq(0, from - 1, 0), Seq(1, n - 1, vocab)), n - from, vocab)
+    val ce = subtract(logsumexp(pred, 1), reshape(takeAlong(pred, ints(ids.drop(from), n - from, 1), 1), n - from))
+    divide(sum(ce, 0), scalar((n - from).toFloat))
+
+  /** the loss of `ids` from `from` on, the rows' changes in force (no gradient: the fast path) */
+  def pleLoss(ids: Array[Int], from: Int): Float =
+    require(ids.length <= Qwen4.chunk && from >= 1 && from < ids.length, "pleLoss: one chunk, an answer after a token")
+    val s = new Scope
+    val st = newState()
+    try nll(run(ids, st, all = true)(using s), ids, from)(using s).itemFloat
+    finally { st.close(); s.close() }
+
+  /**
+   * THE GRADIENT OF THE LOSS BY THE ROWS READ (each PLE layer's `pleRows(ids)`, [m, width] floats in their order),
+   * and the loss. LAYER BY LAYER, so only one layer's graph is ever held: the streams entering each layer kept from a
+   * pass with no gradient (the kernels), then from the head down, the cotangent of a layer's output taken back
+   * through that layer alone (its fresh state: one chunk, as the pass had it) — `valueAndGrad` of Σ(layer(x) · g) by
+   * x is Jᵀg. The same gradient as one graph of the whole would give (the delta rule by ops there, the kernel in the
+   * pass: they agree to rounding), in the memory of a layer: a graph of all 40 layers held ~2 MB of delta-rule state
+   * a position and linear layer, 7.5 GB for 128 tokens.
+   */
+  def pleGradient(ids: Array[Int], from: Int): (Float, Map[Int, (Array[Long], Array[Float])]) =
+    val n = ids.length
+    require(ples.nonEmpty, "pleGradient: a model with no PLE")
+    require(n >= 8 && n <= Qwen4.chunk && from >= 1 && from < n, "pleGradient: 8 to one chunk of tokens, an answer")
+    val lowest = ples.keys.min
+    val rows = pleRows(ids)
+    val s = new Scope
+    try
+      // the pass with no gradient: the streams entering each layer from the lowest PLE layer on
+      val xs = new Array[Arr | Null](layers + 1)
+      val st = newState()
+      try
+        var x = Scope(s)(embedStreams(ints(ids, 1, n))).eval()
+        for i <- 0 until layers do
+          if i >= lowest then xs(i) = x
+          val next = Scope(s)(layer(i, x, st, ids)).eval()
+          if i < lowest then s.release(x)
+          x = next
+        xs(layers) = x
+      finally st.close()
+      // the loss and its cotangent at the last layer's output
+      val (loss, top) = valueAndGrad(Seq(xs(layers).nn), Seq(0))(in => nll(lmHead(mixed(in(0))), ids, from))(using s)
+      val lossValue = loss.itemFloat
+      s.release(xs(layers).nn)
+      var g = top.head.eval()
+      val grads = scala.collection.mutable.Map.empty[Int, (Array[Long], Array[Float])]
+      differentiable = true
+      try
+        for i <- (layers - 1) to lowest by -1 do
+          val ple = ples.get(i)
+          val p0 = ple.map(p => zeros(Seq(rows(i).length, p.width), Dtype.Float32)(using s))
+          val argnums = (if i > lowest then Seq(0) else Nil) ++ p0.map(_ => 1)
+          val cot = g
+          val (_, gs) = valueAndGrad(xs(i).nn +: p0.toSeq, argnums) { in =>
+            val fresh = newState()
+            ple.foreach(p => p.learning = (rows(i).zipWithIndex.toMap, in(1)))
+            try
+              val y = layer(i, in(0), fresh, ids)
+              sum(reshape(multiply(astype(y, Dtype.Float32), astype(cot, Dtype.Float32)), n * streamDim), 0)
+            finally
+              ple.foreach(_.learning = null)
+              fresh.close()
+          }(using s)
+          s.release(xs(i).nn)
+          p0.foreach(s.release)
+          if i > lowest then
+            val next = gs.head.eval()
+            s.release(g)
+            g = next
+          if ple.nonEmpty then grads(i) = (rows(i), gs.last.toFloats)
+      finally differentiable = false
+      (lossValue, grads.toMap)
+    finally
+      s.close()
+      Mlx.clearCache()
 
   /** the logits [1, m, vocab] after the last token of `ids` (m = 1) or after each token of the last chunk (`all`),
    * the state moved on by them — a long prompt in chunks of `chunk` tokens (the sparse selection's mask is chunk ×

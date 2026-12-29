@@ -459,26 +459,7 @@ final class Qwen35 private (val config: Qwen35Config, weights: Map[String, Arr],
    * state [Dv, Dk] decayed by g, corrected toward v along k by beta, read along q. q, k [1, n, Hk, Dk] (key heads
    * shared by Hv / Hk value heads), v [1, n, Hv, Dv], g and beta [1, n, Hv], the state [1, Hv, Dv, Dk] in float32 */
   private def deltaOps(q: Arr, k: Arr, v: Arr, g: Arr, beta: Arr, state0: Arr, n: Int)(using Scope): (Arr, Arr) =
-    val r = linearValueHeads / linearKeyHeads
-    val ones = floats(Array.fill(r)(1f), 1, 1, 1, r, 1)
-    def heads(t: Arr) = // [1, n, Hk, Dk] → [1, n, Hv, Dk], each key head for its r value heads
-      reshape(multiply(expandDims(astype(t, Dtype.Float32), 3), ones), 1, n, linearValueHeads, linearKeyDim)
-    val (qh, kh, vf) = (heads(q), heads(k), astype(v, Dtype.Float32))
-    val (gf, bf) = (astype(g, Dtype.Float32), astype(beta, Dtype.Float32))
-    def at(t: Arr, i: Int) = reshape(slice(t, Seq(0, i, 0, 0).take(t.ndim), (Seq(1, i + 1) ++ t.shape.drop(2))),
-      (1 +: t.shape.drop(2))*)
-    var state = state0
-    val ys = (0 until n).map { i =>
-      val (qi, ki, vi) = (at(qh, i), at(kh, i), at(vf, i)) // [1, Hv, Dk], [1, Hv, Dk], [1, Hv, Dv]
-      val gi = reshape(slice(gf, Seq(0, i, 0), Seq(1, i + 1, linearValueHeads)), 1, linearValueHeads, 1, 1)
-      val bi = reshape(slice(bf, Seq(0, i, 0), Seq(1, i + 1, linearValueHeads)), 1, linearValueHeads, 1)
-      state = multiply(state, gi)
-      val mem = sum(multiply(state, expandDims(ki, 2)), -1) // [1, Hv, Dv]
-      val delta = multiply(subtract(vi, mem), bi)
-      state = add(state, multiply(expandDims(ki, 2), expandDims(delta, -1)))
-      expandDims(sum(multiply(state, expandDims(qi, 2)), -1), 1) // [1, 1, Hv, Dv]
-    }
-    (astype(concatenate(ys, 1), q.dtype), state)
+    Qwen35.deltaOps(q, k, v, g, beta, state0, n, linearKeyHeads, linearValueHeads, linearKeyDim)
 
   private def mlp(l: Layer, x: Arr, n: Int)(using Scope): Arr =
     if experts == 0 then
@@ -594,6 +575,31 @@ final class Qwen35 private (val config: Qwen35Config, weights: Map[String, Arr],
     Mlx.clearCache()
 
 object Qwen35:
+  /** THE GATED DELTA RULE BY OPS (differentiable: the kernels have no gradient), a position at a time (mlx_lm's
+   * `_gated_delta_step_ops`) — Qwen3.5's and Qwen4's training path; see the class's `deltaOps` */
+  def deltaOps(q: Arr, k: Arr, v: Arr, g: Arr, beta: Arr, state0: Arr, n: Int, linearKeyHeads: Int,
+      linearValueHeads: Int, linearKeyDim: Int)(using Scope): (Arr, Arr) =
+    val r = linearValueHeads / linearKeyHeads
+    val ones = floats(Array.fill(r)(1f), 1, 1, 1, r, 1)
+    def heads(t: Arr) = // [1, n, Hk, Dk] → [1, n, Hv, Dk], each key head for its r value heads
+      reshape(multiply(expandDims(astype(t, Dtype.Float32), 3), ones), 1, n, linearValueHeads, linearKeyDim)
+    val (qh, kh, vf) = (heads(q), heads(k), astype(v, Dtype.Float32))
+    val (gf, bf) = (astype(g, Dtype.Float32), astype(beta, Dtype.Float32))
+    def at(t: Arr, i: Int) = reshape(slice(t, Seq(0, i, 0, 0).take(t.ndim), (Seq(1, i + 1) ++ t.shape.drop(2))),
+      (1 +: t.shape.drop(2))*)
+    var state = state0
+    val ys = (0 until n).map { i =>
+      val (qi, ki, vi) = (at(qh, i), at(kh, i), at(vf, i)) // [1, Hv, Dk], [1, Hv, Dk], [1, Hv, Dv]
+      val gi = reshape(slice(gf, Seq(0, i, 0), Seq(1, i + 1, linearValueHeads)), 1, linearValueHeads, 1, 1)
+      val bi = reshape(slice(bf, Seq(0, i, 0), Seq(1, i + 1, linearValueHeads)), 1, linearValueHeads, 1)
+      state = multiply(state, gi)
+      val mem = sum(multiply(state, expandDims(ki, 2)), -1) // [1, Hv, Dv]
+      val delta = multiply(subtract(vi, mem), bi)
+      state = add(state, multiply(expandDims(ki, 2), expandDims(delta, -1)))
+      expandDims(sum(multiply(state, expandDims(qi, 2)), -1), 1) // [1, 1, Hv, Dv]
+    }
+    (astype(concatenate(ys, 1), q.dtype), state)
+
   /** what a hybrid model's caches hold (KV and recurrent layers) */
   def bytesOf(caches: Vector[KvCache | LinearState]): Model.Bytes =
     caches.foldLeft(Model.Bytes(0L, 0L, 0L)) {
