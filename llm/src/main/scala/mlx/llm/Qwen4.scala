@@ -248,6 +248,9 @@ object Qwen4:
  * convolution's window (its last inputs) */
 final class PleState(history: Array[Int]):
   val scope = new Scope
+  /** this session's PLE rows learned (`PleRows`, an adapter asked by one request): row -> its change, added as it
+   * is read; null: the model's own (`Qwen4.pleChanges`) */
+  @volatile var changes: java.util.Map[Long, Array[Float]] | Null = null
   var tokens: Array[Int] = history
   var window: Arr | Null = null
   /** guesses being checked: a pass keeps its inputs, to go back to after any of its positions (`backTo`) */
@@ -634,13 +637,12 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
     /** the rows [m] of the table as [m, rowWidth] bf16 — ONLY those rows read from the file (a mapped array would
      * be read whole: 100 MB a shard), those not kept in memory read many at once (`Rows.each`); 4-bit affine
      * dequantized on the host: q · scale + bias a group of `tg` */
-    private def lookup(rows: Array[Long])(using Scope): Arr =
+    private def lookup(rows: Array[Long], learned: java.util.Map[Long, Array[Float]] | Null)(using Scope): Arr =
       val out = Array.ofDim[Float](rows.length * rowWidth)
       val distinct = rows.distinct
       val at = distinct.iterator.zip(reader.of(distinct).iterator).toMap
       for (r, j) <- rows.zipWithIndex do System.arraycopy(at(r), 0, out, j * rowWidth, rowWidth)
       // the rows learned (`PleRows`): their change added as they are read
-      val learned = changes
       if learned != null then
         for (r, j) <- rows.zipWithIndex do
           val c = learned.get(r)
@@ -686,7 +688,7 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
       val picked = NGram.rows(config, index, before, ids, ngramEos)
       st.tokens = (before ++ ids).takeRight(ngramSize - 1)
       val flat = picked.flatten
-      val read = reshape(lookup(flat), 1, n, pleDim)
+      val read = reshape(lookup(flat, if st.changes != null then st.changes else changes), 1, n, pleDim)
       val l = learning
       val emb = if l == null then read else
         val (place, p) = l
@@ -1218,6 +1220,12 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
     ples.flatMap((i, p) => Option(p.changes).map(c => i -> c.nn))
   def pleChanges_=(c: Map[Int, java.util.Map[Long, Array[Float]]]): Unit =
     ples.foreach((i, p) => p.changes = c.getOrElse(i, null))
+
+  /** ONE SESSION'S rows learned (`Session(prepare = ...)`): its states read them, the model's own stay as they are —
+   * sessions with other rows, or none, run beside it in the same batch */
+  def pleFor(c: Map[Int, java.util.Map[Long, Array[Float]]]): Model.State => Unit =
+    case s: Qwen4State => s.ple.foreach((i, p) => p.changes = c.getOrElse(i, null))
+    case _ => ()
 
   /** the mean cross-entropy of `ids`' tokens from `from` on, each predicted from those before: the logits [1, n, V] */
   private def nll(logits: Arr, ids: Array[Int], from: Int)(using Scope): Arr =

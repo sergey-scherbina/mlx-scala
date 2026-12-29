@@ -42,9 +42,11 @@ object Timing:
 final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int => Boolean,
     cache: PrefixCache | Null = null, marks: Seq[Int] = Nil, sampling: Sampling = Sampling.Greedy,
     guesses: Int = 0, port: Port | Null = null, anchors: Set[Int] = Set.empty, drafts: Int = 0,
-    batch: Batch | Null = null):
+    batch: Batch | Null = null, prepare: Model.State => Unit = Session.asIs):
   if batch != null then batch.nn.join(this)
   private var state: Model.State | Null = null
+  // a state made or restored for this session: `prepare` puts on what is its own (Qwen4: the PLE rows learned)
+  private def made(s: Model.State): Model.State = { prepare(s); s }
   private var cached = 0
   /** TWINS: when set (and a cache is there), the state of all but the prompt's last token is kept in the cache as
    * soon as it is fed, so a session of the very same prompt restores it instead of feeding the prompt again */
@@ -223,7 +225,7 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
       if at < 0 then
         sampling.seed.foreach(Mlx.randomSeed)
         val reused = if cache == null then None else cache.nn.lookup(prompt, atOrPast = model.canTruncate)
-        state = reused.fold(model.newState())((_, snap) => model.restore(snap))
+        state = made(reused.fold(model.newState())((_, snap) => model.restore(snap)))
         at = reused.fold(0)(_._1)
         // a snapshot at or past the prompt's end: cut back to all but its last token (the first step's)
         if prompt.nonEmpty && at >= prompt.length then
@@ -231,8 +233,8 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
           else
             val old = state.nn
             cache.nn.lookup(prompt) match
-              case Some((m, snap)) => state = model.restore(snap); at = m
-              case None => state = model.newState(); at = 0
+              case Some((m, snap)) => state = made(model.restore(snap)); at = m
+              case None => state = made(model.newState()); at = 0
             old.close()
         cached = at
         points = (marks.filter(m => m > at && m < prompt.length) ++ checkpoints(at)).distinct.sorted
@@ -243,7 +245,7 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
         cache.nn.lookup(prompt) match
           case Some((m, snap)) if m > at =>
             val old = state.nn
-            state = model.restore(snap)
+            state = made(model.restore(snap))
             old.close()
             at = m
             cached = m
@@ -674,6 +676,8 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
     if draftState != null then draftState.nn.close()
 
 object Session:
+  /** a state as the model made it */
+  val asIs: Model.State => Unit = _ => ()
   /** the last tokens a repeat must be like: to begin, while the text is being copied (a word changed, the copy goes on
    * three tokens after it), and at most, after wrong guesses (doubled each time) */
   @volatile var likeLeast: Int = 8
