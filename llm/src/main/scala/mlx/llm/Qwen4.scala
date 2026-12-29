@@ -1243,6 +1243,17 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
     try nll(run(ids, st, all = true)(using s), ids, from)(using s).itemFloat
     finally { st.close(); s.close() }
 
+  /** the logits after each of `ids` from `from` - 1 on, the last left out: [n - from, V] (one chunk, a state of its
+   * own) — on the mapped weights: refused on hot experts, whose copies `squeezeExperts` does not change */
+  def answerLogits(ids: Array[Int], from: Int)(using s: Scope): Arr =
+    require(ids.length <= Qwen4.chunk && from >= 1 && from < ids.length, "answerLogits: one chunk, an answer")
+    require(expertSlots == 0, "answerLogits: the model is on hot experts")
+    val st = newState()
+    try
+      val l = slice(run(ids, st, all = true), Seq(0, from - 1, 0), Seq(1, ids.length - 1, vocab))
+      reshape(l, ids.length - from, vocab).eval()
+    finally st.close()
+
   /**
    * THE GRADIENT OF THE LOSS BY THE ROWS READ (each PLE layer's `pleRows(ids)`, [m, width] floats in their order),
    * and the loss. LAYER BY LAYER, so only one layer's graph is ever held: the streams entering each layer kept from a
