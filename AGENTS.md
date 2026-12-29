@@ -117,6 +117,9 @@ on Native (`withEmbedResources`). Lines of code at most 120 characters.
   Tiles of queries made here in Scala saved nothing: MLX is lazy, all the tiles' scores are alive in one evaluation.
   Training: a causal pass by the fused kernel (its backward keeps a number a row), a trie's by
   `Mlx.attentionCheckpointed` (an array mask: the scores computed again in the backward pass). FusedAttentionSuite.
+  A LoRA step on Qwen3-0.6B, 512 tokens (`trainPeak`), peak over the model: one 2.6 -> 1.9 GB, a batch of 8 11.6 -> 6.9,
+  a trie of 8 6.9 -> 2.7, each 14-21% faster. Whole models reading 16k tokens (`longPromptPeak`), the same answers and
+  about the same time: Qwen3.5-4B by 2048 3.1 -> 2.3 GB, by 512 1.7 -> 1.5; 0.8B by 2048 2.3 -> 1.6, by 512 none.
 - PORTS (2026-12-18/20): `Port.forced` — JUMP-FORWARD: tokens a port allows one way are taken without a pick and fed
   in one pass with the token read (`Session.jumped`; JumpSuite). A port's session joins the `Batch` rounds when other
   sessions decode (`Batch.crowded`): its pending token read and told to the port before its pick is masked

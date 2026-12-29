@@ -3,14 +3,15 @@ package mlx.llm
 import mlx.*
 import mlx.Mlx.*
 
-/** Qwen3's attention by ops (while training) gives the fused kernel's logits */
+/** Qwen3's attention by ops (while training at most 8 queries: more go by the fused kernel, whose gradient
+ * FusedAttentionSuite checks) gives the fused kernel's states */
 class AttentionOpsSuite extends munit.FunSuite:
   override val munitTimeout = scala.concurrent.duration.Duration(5, "min")
   test("attention by ops == the fused kernel"):
     val dir = Models.snapshot("mlx-community/Qwen3-Embedding-0.6B-4bit-DWQ")
     assume(dir.isDefined, "Qwen3-Embedding-0.6B is not in the HuggingFace cache")
     val m = Model.load(dir.get).asInstanceOf[Qwen3]
-    val ids = Chat.load(dir.get).tokenizer.encode("def parse(s: String): Option[Int] = s.toIntOption // short")
+    val ids = Chat.load(dir.get).tokenizer.encode("def parse(s: String): Option[Int] = s.toIntOption // short").take(8)
     def last(train: Boolean) =
       m.training(train)
       val sc = new Scope
