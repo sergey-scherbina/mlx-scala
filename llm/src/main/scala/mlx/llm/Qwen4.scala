@@ -1261,8 +1261,11 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
           x = next
         xs(layers) = x
       finally st.close()
-      // the loss and its cotangent at the last layer's output
-      val (loss, top) = valueAndGrad(Seq(xs(layers).nn), Seq(0))(in => nll(lmHead(mixed(in(0))), ids, from))(using s)
+      // the loss and its cotangent at the last layer's output (the final mix is a Hyper: by ops, as below)
+      differentiable = true
+      val (loss, top) =
+        try valueAndGrad(Seq(xs(layers).nn), Seq(0))(in => nll(lmHead(mixed(in(0))), ids, from))(using s)
+        finally differentiable = false
       val lossValue = loss.itemFloat
       s.release(xs(layers).nn)
       var g = top.head.eval()
