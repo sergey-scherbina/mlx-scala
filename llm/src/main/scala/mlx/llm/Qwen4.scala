@@ -414,6 +414,9 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
   @volatile private var hotExperts: Map[String, ExpertCache] = hotAtLoad
   // a gradient taken now (`pleGradient`, on the MLX thread): the kernels with none give way to MLX's operations
   private var differentiable = false
+  /** an index array cut off a gradient's tape (MLX has no vjp with respect to indices): while a gradient is taken
+   * (`pleGradient`), its values as a constant — the router's picks and the indexer's blocks are not trained */
+  private def held(a: Arr)(using Scope): Arr = if differentiable then ints(a.toInts, a.shape*) else a
 
   /** the hot experts a layer now; 0: all of them, mapped */
   override def expertSlots: Int = hotExperts.values.headOption.map(_.slots).getOrElse(0)
@@ -729,8 +732,8 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
       Some(astype(floats(Array.tabulate(experts)(e => if flags(e) then 1f + favourLive else 1f), 1, 1, experts),
         Dtype.BFloat16))
     val pickFrom = biasMask.get(l.i).orElse(live).fold(gates)(m => multiply(gates, m))
-    val inds = slice(argpartition(pickFrom, experts - expertsPerToken, -1), Seq(0, 0, experts - expertsPerToken),
-      Seq(1, n, experts))
+    val inds = held(slice(argpartition(pickFrom, experts - expertsPerToken, -1), Seq(0, 0, experts - expertsPerToken),
+      Seq(1, n, experts)))
     if Qwen4.routingCounts != null then
       val c = Qwen4.routingCounts.nn(math.min(l.i, layers - 1))
       inds.toInts.foreach(e => c(e) += 1)
@@ -911,7 +914,7 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
     val complete = len / ratio
     val scores = blockScores(l, x, idx, offset)                     // [1, 1, B]: every block is complete and visible
     val kth = complete - topk
-    val best = slice(argpartition(scores, kth, -1), Seq(0, 0, kth), Seq(1, 1, complete))   // [1, 1, topk]
+    val best = held(slice(argpartition(scores, kth, -1), Seq(0, 0, kth), Seq(1, 1, complete)))   // [1, 1, topk]
     val within = ints(Array.tabulate(ratio)(identity), 1, 1, ratio)
     val inBlocks = reshape(add(expandDims(multiply(astype(best, Dtype.Int32), int(ratio)), -1), within), topk * ratio)
     if len == complete * ratio then inBlocks
@@ -936,7 +939,7 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
     val scores = where(visible, scores0, scalar(Float.NegativeInfinity))
     // the topk-th highest score per query: the blocks at or above it are the selected (ties: all taken)
     val kth = complete - topk
-    val parted = argpartition(scores, kth, -1)
+    val parted = held(argpartition(scores, kth, -1))
     val threshold = takeAlong(scores, slice(parted, Seq(0, 0, kth), Seq(1, n, kth + 1)), -1)
     val picked = astype(greater(scores, subtract(threshold, scalar(1e-6f))), Dtype.Float32) // [1, n, B]
     val perToken = reshape(multiply(expandDims(picked, -1), floats(Array.fill(ratio)(1f), 1, 1, 1, ratio)), 1, n,
@@ -970,7 +973,7 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
     val visible = greater(ints(completes, 1, n, 1), ints(Array.tabulate(complete)(identity), 1, 1, complete))
     val scores = where(visible, scores0, scalar(Float.NegativeInfinity))
     val kth = complete - topk
-    val best = slice(argpartition(scores, kth, -1), Seq(0, 0, kth), Seq(1, n, complete))     // [1, n, topk]
+    val best = held(slice(argpartition(scores, kth, -1), Seq(0, 0, kth), Seq(1, n, complete)))     // [1, n, topk]
     val within = ints(Array.tabulate(ratio)(identity), 1, 1, 1, ratio)
     val inBlocks = reshape(add(expandDims(multiply(astype(best, Dtype.Int32), int(ratio)), -1), within), n, topk * ratio)
     // the incomplete last block's tokens (clamped where past the query: masked out)
@@ -1008,7 +1011,7 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
     val visible = greater(ints(completes, 1, n, 1), ints(Array.tabulate(complete)(identity), 1, 1, complete))
     val scores = where(visible, scores0, scalar(Float.NegativeInfinity))
     val kth = complete - topk
-    val best = astype(slice(argpartition(scores, kth, -1), Seq(0, 0, kth), Seq(1, n, complete)), Dtype.Int32)
+    val best = held(astype(slice(argpartition(scores, kth, -1), Seq(0, 0, kth), Seq(1, n, complete)), Dtype.Int32))
     // a block the query cannot see yet is the sentinel -1: the kernel skips it
     val blocks = where(greater(ints(completes, 1, n, 1), best), best, int(-1))
     val ends = ints(Array.tabulate(n)(j => offset + j + 1), 1, n)
