@@ -430,21 +430,22 @@ final class Qwen3 private (val config: Qwen3Config, weights: Map[String, Arr], o
   def logitsAll(ids: Arr, state: Model.State)(using Scope): Arr =
     logits(ids, state.asInstanceOf[State].caches, all = true)
 
-  /** while training, attention by ops: MLX's fused kernel has no gradient for a short query ("the vector kernels do
-   * not produce a logsumexp") — a query head's group of `heads / kvHeads` on its key head, the future masked */
+  /** while training a short query (`Qwen3.fusedGradient`), attention by ops: MLX's fused kernel has no gradient there
+   * ("the vector kernels do not produce a logsumexp") — a query head's group of `heads / kvHeads` on its key head,
+   * the future masked */
   private var differentiable = false
   override def training(on: Boolean): Unit = differentiable = on
   private def attentionByOps(q: Arr, keys: Arr, values: Arr, n: Int, offset: Int)(using Scope): Arr =
     val rep = config.heads / kvHeads
     val t = keys.dim(2)
-    val qg = reshape(q, 1, kvHeads, rep * n, headDim)
+    val qg = reshape(q, q.dim(0), kvHeads, rep * n, headDim)
     val s = astype(multiply(matmul(qg, transpose(keys, 0, 1, 3, 2)), astype(scalar(scale), q.dtype)), Dtype.Float32)
     val mask = Array.tabulate(rep * n * t) { k =>
       val (row, j) = (k / t, k % t)
       if j <= offset + row % n then 0f else -1e9f
     }
     val p = astype(softmax(add(s, floats(mask, rep * n, t)), -1), q.dtype)
-    reshape(matmul(p, values), 1, config.heads, n, headDim)
+    reshape(matmul(p, values), q.dim(0), config.heads, n, headDim)
 
   private def attention(i: Int, l: Layer, x: Arr, n: Int, cache: KvCache)(using Scope): Arr =
     val offset = cache.offset
@@ -456,7 +457,7 @@ final class Qwen3 private (val config: Qwen3Config, weights: Map[String, Arr], o
     val k = rope(transpose(rmsNorm(reshape(kx, 1, n, kvHeads, headDim), l.kNorm, eps), 0, 2, 1, 3),
       headDim, false, ropeTheta, 1f, offset)
     val (keys, values) = cache.update(k, split(adapted(i, "v", l.v, x), kvHeads))
-    val a = if differentiable then attentionByOps(q, keys, values, n, offset)
+    val a = if differentiable && !Qwen3.fusedGradient(n) then attentionByOps(q, keys, values, n, offset)
       else Mlx.attention(q, keys, values, scale, causal = n > 1)
     adapted(i, "o", l.o, reshape(transpose(a, 0, 2, 1, 3), 1, n, config.heads * headDim))
 
@@ -536,17 +537,11 @@ final class Qwen3 private (val config: Qwen3Config, weights: Map[String, Arr], o
     }
 
   /** A BATCH FOR TRAINING: the hidden states after the last norm of B sequences at once (`ids` [B, n], each padded
-   * on the right to n: with the future masked, a sequence's rows never see its padding), no cache, attention by ops
-   * (a gradient through it) under one causal mask for all layers and rows — [B, n, hidden]. `Lora.stepBatch`'s pass:
+   * on the right to n: with the future masked, a sequence's rows never see its padding), no cache, causal attention
+   * for all layers and rows — [B, n, hidden]. `Lora.stepBatch`'s pass:
    * the projections, the MLP and the adapters on B·n rows at once instead of B passes */
   override def hiddenBatch(ids: Arr)(using s: Scope): Arr =
     val (b, n) = (ids.dim(0), ids.dim(1))
-    val rep = config.heads / kvHeads
-    // the causal mask once: a query row (its group's rep heads stacked: row % n is its position) sees keys up to it
-    val mask = Scope(s)(floats(Array.tabulate(rep * n * n) { k =>
-      val (row, j) = (k / n, k % n)
-      if j <= row % n then 0f else -1e9f
-    }, rep * n, n))
     var h = Scope(s)(reshape(embed.rows(reshape(ids, b * n)), b, n, hidden))
     var i = 0
     while i < layers do
@@ -559,10 +554,8 @@ final class Qwen3 private (val config: Qwen3Config, weights: Map[String, Arr], o
         val k = rope(transpose(rmsNorm(reshape(adapted(i, "k", l.k, xn), b, n, kvHeads, headDim), l.kNorm, eps),
           0, 2, 1, 3), headDim, false, ropeTheta, 1f, 0)
         val v = transpose(reshape(adapted(i, "v", l.v, xn), b, n, kvHeads, headDim), 0, 2, 1, 3)
-        val qg = reshape(q, b, kvHeads, rep * n, headDim)
-        val sc = astype(multiply(matmul(qg, transpose(k, 0, 1, 3, 2)), astype(scalar(scale), q.dtype)), Dtype.Float32)
-        val p = astype(softmax(add(sc, mask), -1), q.dtype)
-        val att = reshape(matmul(p, v), b, config.heads, n, headDim)
+        val att = if Qwen3.fusedGradient(n) then Mlx.attention(q, k, v, scale, causal = true)
+          else attentionByOps(q, k, v, n, 0)
         val a = add(x, adapted(i, "o", l.o, reshape(transpose(att, 0, 2, 1, 3), b, n, config.heads * headDim)))
         val m = rmsNorm(a, l.postNorm, eps)
         add(a, adapted(i, "down", l.down, multiply(silu(adapted(i, "gate", l.gate, m)), adapted(i, "up", l.up, m))))
@@ -581,13 +574,12 @@ final class Qwen3 private (val config: Qwen3Config, weights: Map[String, Arr], o
     for j <- 0 until n do
       require(parent(j) < j, s"a parent comes before its child: $j ← ${parent(j)}")
       depth(j) = if parent(j) < 0 then 0 else depth(parent(j)) + 1
-    val rep = config.heads / kvHeads
-    // the mask: a row its ancestors and itself; rep rows a position (a key head's group stacked: row % n)
-    val one = Array.fill(n * n)(-1e9f)
+    // the mask: a row its ancestors and itself
+    val one = new Array[Float](n * n)
     for j <- 0 until n do
       var a = j
-      while a >= 0 do { one(j * n + a) = 0f; a = parent(a) }
-    val mask = Scope(s)(floats(Array.tabulate(rep * n * n)(k => one(k % (n * n))), rep * n, n))
+      while a >= 0 do { one(j * n + a) = 1f; a = parent(a) }
+    val mask = Scope(s)(greater(floats(one, 1, 1, n, n), scalar(0.5f)))
     val half = headDim / 2
     val angle = Array.tabulate(n * half)(k => depth(k / half) * math.pow(ropeTheta, -2.0 * (k % half) / headDim))
     val cos = Scope(s)(floats(angle.map(a => math.cos(a).toFloat), n, half))
@@ -611,10 +603,8 @@ final class Qwen3 private (val config: Qwen3Config, weights: Map[String, Arr], o
         val k = rotate(transpose(rmsNorm(reshape(adapted(i, "k", l.k, xn), 1, n, kvHeads, headDim), l.kNorm, eps),
           0, 2, 1, 3), kvHeads)
         val v = transpose(reshape(adapted(i, "v", l.v, xn), 1, n, kvHeads, headDim), 0, 2, 1, 3)
-        val qg = reshape(q, 1, kvHeads, rep * n, headDim)
-        val sc = astype(multiply(matmul(qg, transpose(k, 0, 1, 3, 2)), astype(scalar(scale), q.dtype)), Dtype.Float32)
-        val p = astype(softmax(add(sc, mask), -1), q.dtype)
-        val att = reshape(matmul(p, v), 1, config.heads, n, headDim)
+        // no matrix of scores kept a layer until the gradients: computed again there
+        val att = Mlx.attentionCheckpointed(q, k, v, scale, mask)
         val a = add(x, adapted(i, "o", l.o, reshape(transpose(att, 0, 2, 1, 3), 1, n, config.heads * headDim)))
         val m = rmsNorm(a, l.postNorm, eps)
         add(a, adapted(i, "down", l.down, multiply(silu(adapted(i, "gate", l.gate, m)), adapted(i, "up", l.up, m))))
@@ -633,6 +623,11 @@ final class Qwen3 private (val config: Qwen3Config, weights: Map[String, Arr], o
     Mlx.clearCache()
 
 object Qwen3:
+  /** a gradient through MLX's fused attention: for more than 8 queries. Its backward pass keeps a number a row (the
+   * log of the softmax's sum) and computes the scores again a tile at a time (FlashAttention's), where the ops keep
+   * every layer's heads x n x n of them until the gradients. MLX_SCALA_FUSED_GRADIENT=0: always the ops */
+  private val fusedGradients: Boolean = !sys.env.get("MLX_SCALA_FUSED_GRADIENT").contains("0")
+  private def fusedGradient(n: Int): Boolean = fusedGradients && n > 8
   /** a hook on the residual stream: after layer `layer`, `h` [1, n, hidden] — what to go on with */
   trait Hook:
     def after(layer: Int, h: Arr)(using Scope): Arr

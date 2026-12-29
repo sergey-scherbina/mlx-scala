@@ -88,6 +88,7 @@ private object C:
   def okm_rope_dynamic(x: Long, dims: CInt, traditional: CInt, base: CFloat, scale: CFloat, offset: Long): Long = extern
   def okm_sdpa(q: Long, k: Long, v: Long, scale: CFloat, causal: CInt): Long = extern
   def okm_sdpa_mask(q: Long, k: Long, v: Long, scale: CFloat, mask: Long): Long = extern
+  def okm_sdpa_checkpointed(q: Long, k: Long, v: Long, scale: CFloat, mask: Long): Long = extern
   def okm_load_open(path: CString): Long = extern
   def okm_buffer(shape: Ptr[CInt], ndim: CInt, dtype: CInt): Long = extern
   def okm_memory_pressure(): CInt = extern
@@ -216,6 +217,8 @@ private[mlx] object Okm:
   def sdpa(q: Long, k: Long, v: Long, scale: Float, causal: Boolean): Long =
     C.okm_sdpa(q, k, v, scale, if causal then 1 else 0)
   def sdpaMask(q: Long, k: Long, v: Long, scale: Float, mask: Long): Long = C.okm_sdpa_mask(q, k, v, scale, mask)
+  def sdpaCheckpointed(q: Long, k: Long, v: Long, scale: Float, mask: Long): Long =
+    C.okm_sdpa_checkpointed(q, k, v, scale, mask)
 
   def subtract(a: Long, b: Long): Long = C.okm_subtract(a, b)
   def silu(a: Long): Long = C.okm_silu(a)

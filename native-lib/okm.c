@@ -208,14 +208,60 @@ void* okm_rope_dynamic(void* x, int dims, int traditional, float base, float sca
     A(offset), (mlx_array){0}, S));
 }
 // `causal` 1: the causal mask; else none
+// THE FUSED KERNEL FORCED WHERE MLX'S OWN CHOICE HOLDS THE WHOLE MATRIX OF SCORES (FlashAttention's reason: tiles and
+// a running softmax, nothing of n x len kept). For more than 8 queries of head dim 192 or 256 MLX goes by matmul and
+// softmax, a little faster on a short context — and heads x n x len scores a layer: 571 MB for 512 queries at 32k
+// tokens, 21 MB fused, the time the same. Forced once the scores would pass MLX_SCALA_SCORES_MB (64; negative: never)
+static int whole_scores(void* q, void* k, void* v) {
+  static long limit = -2;
+  if (limit == -2) { const char* e = getenv("MLX_SCALA_SCORES_MB"); limit = e && *e ? atol(e) : 64; if (limit < 0) limit = -1; }
+  if (limit < 0 || on_cpu || mlx_array_ndim(A(q)) != 4) return 0;
+  const int *qs = mlx_array_shape(A(q)), *ks = mlx_array_shape(A(k)), *vs = mlx_array_shape(A(v));
+  if ((qs[3] != 192 && qs[3] != 256) || vs[3] != qs[3] || qs[2] <= 8 || qs[2] > ks[2]) return 0;
+  return (double)qs[0] * qs[1] * qs[2] * ks[2] * mlx_array_itemsize(A(q)) > (double)limit * 1048576;
+}
+static void* sdpa(void* q, void* k, void* v, float scale, const char* mode, mlx_array mask) {
+  mlx_array none = {0};
+  if (whole_scores(q, k, v)) {
+    mlx_array r = mlx_array_new();
+    if (!mlx_fast_scaled_dot_product_attention(&r, A(q), A(k), A(v), scale, mode, mask, none, true, S)) return r.ctx;
+    mlx_array_free(r);  // no fused kernel here after all (a gradient under an array mask): MLX's own way
+    err[0] = 0;
+  }
+  RET(mlx_fast_scaled_dot_product_attention(&r, A(q), A(k), A(v), scale, mode, mask, none, false, S));
+}
 void* okm_sdpa(void* q, void* k, void* v, float scale, int causal) {
-  RET(mlx_fast_scaled_dot_product_attention(&r, A(q), A(k), A(v), scale, causal ? "causal" : "", (mlx_array){0},
-    (mlx_array){0}, false, S));
+  return sdpa(q, k, v, scale, causal ? "causal" : "", (mlx_array){0});
 }
 
 // attention with a mask given as an array: boolean (true: may attend) or additive, broadcast to [B, H, Lq, Lk]
 void* okm_sdpa_mask(void* q, void* k, void* v, float scale, void* mask) {
-  RET(mlx_fast_scaled_dot_product_attention(&r, A(q), A(k), A(v), scale, "array", A(mask), (mlx_array){0}, false, S));
+  return sdpa(q, k, v, scale, "array", A(mask));
+}
+
+// THE SAME, ITS SCORES NOT KEPT FOR THE GRADIENT but computed again in the backward pass (mlx_checkpoint, FlashAttention's
+// selective checkpointing): MLX's fused backward takes no array mask, and its ops keep heads x n x len a layer
+static int masked_attention(mlx_vector_array* res, const mlx_vector_array in, void* payload) {
+  mlx_array a[4], r = mlx_array_new(), none = {0};
+  for (int i = 0; i < 4; i++) { a[i] = mlx_array_new(); mlx_vector_array_get(&a[i], in, i); }
+  int bad = mlx_fast_scaled_dot_product_attention(&r, a[0], a[1], a[2], *(float*)payload, "array", a[3], none, false, S);
+  if (!bad) {
+    mlx_vector_array v = mlx_vector_array_new_data(&r, 1);
+    mlx_vector_array_set(res, v); mlx_vector_array_free(v);
+  }
+  for (int i = 0; i < 4; i++) mlx_array_free(a[i]);
+  mlx_array_free(r);
+  return bad;
+}
+void* okm_sdpa_checkpointed(void* q, void* k, void* v, float scale, void* mask) {
+  float* own = malloc(sizeof(float)); *own = scale;
+  mlx_closure f = mlx_closure_new_func_payload(masked_attention, own, free), c = mlx_closure_new();
+  mlx_vector_array in = mlx_vector_array_new_data((mlx_array[]){A(q), A(k), A(v), A(mask)}, 4), out = mlx_vector_array_new();
+  mlx_array r = mlx_array_new();
+  int bad = mlx_checkpoint(&c, f) || mlx_closure_apply(&out, c, in) || mlx_vector_array_get(&r, out, 0);
+  mlx_vector_array_free(in); mlx_vector_array_free(out); mlx_closure_free(c); mlx_closure_free(f);
+  if (bad) { mlx_array_free(r); return NULL; }
+  return r.ctx;
 }
 
 // a custom Metal kernel: made once, applied with its outputs' shapes and types, its grid, its template arguments

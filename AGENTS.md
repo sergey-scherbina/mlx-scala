@@ -109,6 +109,14 @@ on Native (`withEmbedResources`). Lines of code at most 120 characters.
   plain batch. `stepChoices` (the listwise loss over a trie) ALONE collapsed a frame reader (it asked about 766 of
   1004: the options' scores flattened) — use it beside the generative loss, not instead. Laws: `LoraBatchSuite` (a
   batch's, a trie's and the choices' losses against single passes, within 1%).
+- NO MATRIX OF SCORES (2026-12-29, FlashAttention's reason; `okm_sdpa`): for head dim 192 and 256 and more than 8 queries
+  MLX (0.32.4, no NAX) goes by matmul and softmax and keeps heads x n x len scores a layer. Its tiled kernel is forced
+  once they would pass MLX_SCALA_SCORES_MB (64; -1: never) — Qwen3.5/3.6's full attention, Qwen4's before the sparse
+  selection, Gemma. `attentionBench` (16/4 heads, dim 256, bf16), peak over the inputs and time, before -> after: 512 queries
+  at 8k tokens 155 -> 21 MB, 12.8 -> 15.9 ms; at 32k 571 -> 21 MB, 58 -> 48 ms; 2048 queries at 8k 621 -> 84 MB, 63 -> 50.
+  Tiles of queries made here in Scala saved nothing: MLX is lazy, all the tiles' scores are alive in one evaluation.
+  Training: a causal pass by the fused kernel (its backward keeps a number a row), a trie's by
+  `Mlx.attentionCheckpointed` (an array mask: the scores computed again in the backward pass). FusedAttentionSuite.
 - PORTS (2026-12-18/20): `Port.forced` — JUMP-FORWARD: tokens a port allows one way are taken without a pick and fed
   in one pass with the token read (`Session.jumped`; JumpSuite). A port's session joins the `Batch` rounds when other
   sessions decode (`Batch.crowded`): its pending token read and told to the port before its pick is masked

@@ -217,6 +217,10 @@ object Mlx:
   /** attention under a mask array (boolean: true = may attend; or additive), broadcast to [B, H, Lq, Lk] */
   def attentionMasked(q: Arr, k: Arr, v: Arr, scale: Float, mask: Arr)(using s: Scope): Arr =
     s.own(Okm.sdpaMask(q.h, k.h, v.h, scale, mask.h))
+  /** `attentionMasked` in a function a gradient is taken of: the scores (heads × Lq × Lk) are not kept until the
+   * backward pass but computed again there */
+  def attentionCheckpointed(q: Arr, k: Arr, v: Arr, scale: Float, mask: Arr)(using s: Scope): Arr =
+    s.own(Okm.sdpaCheckpointed(q.h, k.h, v.h, scale, mask.h))
 
   /** arrays into a .safetensors file, by name, with string metadata */
   def saveSafetensors(path: String, arrays: Seq[(String, Arr)], metadata: Map[String, String] = Map.empty): Unit =
