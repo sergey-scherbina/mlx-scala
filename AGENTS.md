@@ -136,6 +136,7 @@ on Native (`withEmbedResources`). Lines of code at most 120 characters.
 - ROOM BEFORE A BATCH LOAD (2026-12-22, `BigModel.acquire`): a batch-role process loads a model of ANY size only when
   `Mlx.memoryRoom` (free+speculative+file-backed pages) holds the weights + MLX_SCALA_BATCH_RESERVE_GB (4) and the
   pressure is not critical; else it waits (MLX_SCALA_BIG_WAIT_SECONDS) and is refused saying why.
+  The n-gram tables read by rows past the page cache are not counted (`readByRows`): Qwen4-35B needs 26.4 GB, not 39.2.
   MLX_SCALA_ROOM_CHECK=off: no check; interactive processes are never checked. While the gateway was used lately
   (OKAY_BIG_INTERACTIVE_SECONDS) the weights of ANOTHER model an interactive process holds by the lock are not room
   (`heldByOthers`): on the 36 GB machine with Qwen4 (22 GB) up and used, a batch load is refused; idle, it may page it.

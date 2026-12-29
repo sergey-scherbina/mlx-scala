@@ -54,6 +54,18 @@ object BigModel:
     Files.list(dir).toArray.map(_.asInstanceOf[Path]).filter(_.toString.endsWith(".safetensors"))
       .map(p => Files.size(p.toRealPath())).sum
 
+  /** WHAT OF A DIRECTORY'S WEIGHTS A LOAD NEVER HOLDS, bytes: the n-gram tables' shards (`Qwen4Names.tables`), read
+   * from the disk a row at a time past the page cache (`Rows`) — 12.8 of Qwen4-35B's 35.2 GB. Counted whole, the 36 GB
+   * machine could never run it in a batch process, whatever was free. 0 when the rows go through the page cache */
+  def readByRows(dir: Path): Long =
+    def tables(p: Path): Long =
+      SafeTensors.header(p).tensors.collect { case (name, t) if name.contains(".ngram_embedding.shards.") =>
+        val Vector(from, to) = t("data_offsets").list.map(_.long): @unchecked
+        to - from }.sum
+    if !Rows.noCache then 0L
+    else Files.list(dir).toArray.map(_.asInstanceOf[Path]).filter(_.toString.endsWith(".safetensors"))
+      .map(p => try tables(p.toRealPath()) catch case _: Exception => 0L).sum   // a header not read: counted whole
+
   /** ROOM BEFORE A BATCH LOAD, of any size: a small model is no business of the lock, yet its benchmark took
    * 23 GB beside the gateway and the machine swapped into a panic (2026-12-22). A batch process loads only when the
    * machine has room for the weights and MLX_SCALA_BATCH_RESERVE_GB (4) more, and its pressure is not critical; else it
@@ -113,10 +125,11 @@ object BigModel:
     val weights = bytes(dir)
     val wait = sys.env.get("MLX_SCALA_BIG_WAIT_SECONDS").flatMap(_.toLongOption).getOrElse(0L)
     if roomChecked then
+      val loaded = weights - readByRows(dir)
       roomFor(label, wait, () =>
         val held = if interactiveLately then heldByOthers(label) else 0L
         val room = without(mlx.Mlx.memoryRoom, mlx.Mlx.memoryUnused, held)
-        short(room, mlx.Mlx.memoryPressure, weights + reserve).map(w =>
+        short(room, mlx.Mlx.memoryPressure, loaded + reserve).map(w =>
           if held > 0 then
             f"$w, the interactive gateway's model, ${held / 1e9}%.1f GB in memory, not counted (used lately)"
           else w))

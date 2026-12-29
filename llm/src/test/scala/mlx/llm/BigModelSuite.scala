@@ -106,6 +106,20 @@ class BigModelSuite extends munit.FunSuite:
     }
   }
 
+  test("a table read by rows is not weights to hold; everything else is, and a header not read") {
+    withDir { dir =>
+      assertEquals(BigModel.readByRows(dir), 0L)            // m.safetensors is no safetensors: counted whole
+      val head = """{"model.layers.2.ple.ple_embedding.ngram_embedding.shards.0.weight":
+        {"dtype":"U8","shape":[700],"data_offsets":[0,700]},
+        "model.layers.2.ple.key_proj.weight":{"dtype":"U8","shape":[300],"data_offsets":[700,1000]}}"""
+        .getBytes("UTF-8")
+      val b = java.nio.ByteBuffer.allocate(8 + head.length + 1000).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+      b.putLong(head.length).put(head)
+      Files.write(dir.resolve("n.safetensors"), b.array)
+      assertEquals(BigModel.readByRows(dir), if Rows.noCache then 700L else 0L)
+    }
+  }
+
   test("room less held is not below 0; not told stays not told") {
     assertEquals(BigModel.less(10L, 3L), 7L)
     assertEquals(BigModel.less(3L, 10L), 0L)
