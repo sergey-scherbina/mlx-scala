@@ -76,3 +76,21 @@ object Requant:
       case kv => kv
     }
     Files.writeString(out.resolve("config.json"), Json.Obj(cfg).render)
+
+  /** THE LAYERS' EXPERTS ALONE into `out` (with the model's config, for `Qwen4.expertsOf`): each layer's `exact` ones
+   * as they are, the others as coarse as at 2 bits, all in the 4-bit format (`PlanesFile.blur`) — what keeping some
+   * exact loses, measured before anything that saves memory is built */
+  def blurred(dir: Path, out: Path, exact: Map[Int, Set[Int]]): Unit =
+    val config = Json.fromText(Files.readString(dir.resolve("config.json")))
+    val quant = config("quantization")
+    val wanted = exact.flatMap((l, es) => projections.map(p => s"${Qwen4Names.P}layers.$l.mlp.switch_mlp.$p" -> es))
+    for m <- wanted.keys do
+      val q = quant.field(m).collect { case o: Json.Obj => o }.getOrElse(quant)
+      require(q("bits").int == 4, s"$m: its codes are not of 4 bits")
+    Files.createDirectories(out)
+    for shard <- SafeTensors.shards(dir) do
+      if SafeTensors.header(shard).tensors.exists((n, _) => wanted.contains(n.take(n.lastIndexOf('.')))) then
+        PlanesFile.blur(shard, out.resolve(shard.getFileName.toString), wanted)
+    val layers = Json.Arr(exact.keys.toVector.sorted.map(l => Json.num(l.toDouble)))
+    Files.writeString(out.resolve("config.json"), Json.Obj(config.record.toVector :+ ("experts_of_layers" -> layers))
+      .render)

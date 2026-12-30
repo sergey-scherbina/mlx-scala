@@ -69,6 +69,23 @@ class RequantSuite extends munit.FunSuite:
       bits(dequantize(tensors.toMap.apply(s"$same.weight"), tensors.toMap.apply(s"$same.scales"),
         tensors.toMap.apply(s"$same.biases"), 64, 4)))
     assert(SafeTensors.header(cut.resolve("model-00001-of-00002.safetensors")).aligned)
+    // expert 1 exact, expert 0 coarse, both in the 4-bit format: the exact bits, and the 2-bit file's numbers
+    val blurred = out.resolveSibling("blurred")
+    Requant.blurred(dir, blurred, Map(0 -> Set(1)))
+    assertEquals(Json.fromText(Files.readString(blurred.resolve("config.json")))("experts_of_layers").list.map(_.int)
+      .toList, List(0))
+    assert(!Files.exists(blurred.resolve("model-00002-of-00002.safetensors")))
+    val file = blurred.resolve("model-00001-of-00002.safetensors")
+    assert(SafeTensors.header(file).aligned)
+    val mixed = Mlx.loadSafetensors(file.toString)
+    assertEquals(mixed.size, 9)
+    for proj <- Seq("gate_proj", "up_proj", "down_proj") do
+      val m = s"${p}layers.0.mlp.switch_mlp.$proj"
+      def expert(t: collection.Map[String, Arr], e: Int, width: Int) =
+        bits(slice(dequantize(t(s"$m.weight"), t(s"$m.scales"), t(s"$m.biases"), 64, width), Seq(e, 0, 0),
+          Seq(e + 1, 64, 128)))
+      assertEquals(expert(mixed, 1, 4), expert(tensors.toMap, 1, 4))
+      assertEquals(expert(mixed, 0, 4), expert(high, 0, 2))
     val e2 = err(0, "gate_proj", 2); val e4 = err(1, "gate_proj", 4)
     assert(e2 < 0.5, s"2 bits: mean squared error $e2 against a unit-variance weight")
     assert(e2 > e4 * 4, s"2 bits ($e2) should be much worse than 4 ($e4)")
