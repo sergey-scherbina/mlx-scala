@@ -174,6 +174,12 @@ object NGram:
     }
 
 object Qwen4:
+  private[llm] type Q = (Arr, Arr, Arr, Int, Int)
+  /** some layers' experts from another directory (`Qwen4.expertsOf`) */
+  final class Others private[llm] (private[llm] val layers: Map[Int, (Q, Q, Q)], scope: Scope):
+    def at: Vector[Int] = layers.keys.toVector.sorted
+    def close(): Unit = scope.close()
+
   /** the bits a KV cache is kept in by a snapshot (prefix cache, disk): 8 (about half the bytes), 0: as it is; the live
    * cache stays dense. MLX_SCALA_KV_SNAP_BITS */
   @volatile var kvSnapBits: Int = sys.env.get("MLX_SCALA_KV_SNAP_BITS").flatMap(_.toIntOption).getOrElse(8)
@@ -465,6 +471,39 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
         finally inner.close()
       val e = blocks(layer).experts
       squeezed = squeezed.updated(layer, (again(e._1), again(e._2), again(e._3)))
+
+  /** THE EXPERTS OF ANOTHER DIRECTORY of this model (`Requant.experts` wrote it), the layers whose width there is not
+   * this one's: mapped from its files, no memory until a pass runs on them, and then the OS's to take back.
+   * What compares a squeezed model with this one where two do not fit (`Beside`) */
+  def expertsOf(dir: Path): Qwen4.Others =
+    val there = Qwen4Config(Json.fromText(Files.readString(dir.resolve("config.json"))))
+    require(there.layers == layers && there.experts == experts && there.expertDim == expertDim, s"$dir: another model")
+    val scope = new Scope
+    try
+      given Scope = scope
+      val differ = (0 until layers).filter { i =>
+        there.quantized.getOrElse(s"${hotName(i)}.up_proj", (there.groupSize, there.bits)) !=
+          quantized.getOrElse(s"${hotName(i)}.up_proj", (groupSize, bits)) }
+      val prefixes = differ.map(hotName).toSet
+      val shards = SafeTensors.shards(dir)
+        .filter(f => SafeTensors.header(f).tensors.exists((k, _) => prefixes(k.split('.').dropRight(2).mkString("."))))
+      val all = shards.flatMap(SafeTensors.map(_, k => prefixes(k.split('.').dropRight(2).mkString(".")))).toMap
+      val (ours, rest) = all.partition((k, _) => prefixes(k.split('.').dropRight(2).mkString(".")))
+      rest.values.foreach(scope.release)
+      def q(i: Int, n: String) =
+        val m = s"${hotName(i)}.$n"
+        val (gs, b) = there.quantized.getOrElse(m, (there.groupSize, there.bits))
+        (ours(s"$m.weight"), ours(s"$m.scales"), ours(s"$m.biases"), gs, b)
+      Qwen4.Others(differ.map(i => i -> (q(i, "gate_proj"), q(i, "up_proj"), q(i, "down_proj"))).toMap, scope)
+    catch case e: Throwable => { scope.close(); throw e }
+
+  /** `f` on those experts in place of its own; the model is as it was when this returns or throws. On the one thread
+   * MLX runs on, and what `f` makes must be computed (`eval`) before it returns */
+  def on[A](others: Qwen4.Others)(f: => A): A =
+    require(expertSlots == 0, "other experts: the model is on hot experts")
+    val was = squeezed
+    squeezed = was ++ others.layers
+    try f finally squeezed = was
 
   // THE EXPERTS FAVOURED: a layer's gates multiplied by this [1, 1, experts] mask (1 + alpha resident, 1 the rest) for
   // the PICKS only; the picks' weights stay the model's own gates

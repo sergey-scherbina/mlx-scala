@@ -16,15 +16,21 @@ object Requant:
   private val projections = Vector("gate_proj", "up_proj", "down_proj")
 
   /** `bits(layer)`: that layer's experts' new width (2, 4 or 8: the widths a uint32 holds whole; 3, 5, 6 pack
-   * otherwise). `planes`: the high bits of the codes there are (`Planes`; the group stays), not quantized again */
+   * otherwise). `planes`: the high bits of the codes there are, 2 of 4 (`Planes`, on the file by
+   * `PlanesFile`: a few MB of memory, not a shard), not quantized again */
   def experts(dir: Path, out: Path, bits: Map[Int, Int], groupSize: Int = 64, planes: Boolean = false): Unit =
+    require(!Files.exists(out) || !Files.isSameFile(dir, out), "the model itself is not written over")
     require(bits.values.forall(b => Set(2, 4, 8)(b)), s"widths 2, 4 and 8 only: ${bits.values.toSet}")
-    Mlx.init()
+    if !planes then Mlx.init()
     val config = Json.fromText(Files.readString(dir.resolve("config.json")))
     val quant = config("quantization")
     val (gs0, bits0) = (quant("group_size").int, quant("bits").int)
     val old: Map[String, (Int, Int)] =
       quant.record.collect { case (k, o: Json.Obj) => k -> (o("group_size").int, o("bits").int) }.toMap
+    if planes then
+      require(bits.values.forall(_ == 2), "planes: 2 bits of 4")
+      require((for l <- bits.keys; p <- projections yield old.getOrElse(module(l, p), (gs0, bits0)))
+        .forall(_ == (groupSize, 4)), s"planes: of 4-bit codes in groups of $groupSize")
     def module(layer: Int, proj: String) = s"${Qwen4Names.P}layers.$layer.mlp.switch_mlp.$proj"
     Files.createDirectories(out)
     for f <- Files.list(dir).toArray.map(_.asInstanceOf[Path]) if !f.getFileName.toString.endsWith(".safetensors") &&
@@ -36,7 +42,9 @@ object Requant:
       Files.deleteIfExists(target)
       val names = SafeTensors.header(shard).tensors.map(_._1)
       if !names.exists(n => wanted.keys.exists(m => n.startsWith(m + "."))) then
-        try Files.createLink(target, shard) catch case _: Exception => Files.copy(shard, target)
+        // the file itself: a link to a link (HuggingFace's cache) would point to nothing from here
+        try Files.createLink(target, shard.toRealPath()) catch case _: Exception => Files.copy(shard, target)
+      else if planes then PlanesFile.write(shard, target, wanted.keySet)
       else
         val sc = new Scope
         given Scope = sc
@@ -49,9 +57,7 @@ object Requant:
             try
               given Scope = inner
               val (w0, s0, b0) = (tensors(s"$m.weight"), tensors(s"$m.scales"), tensors(s"$m.biases"))
-              require(!planes || gs == groupSize, s"$m has groups of $gs: its planes keep them")
-              val (w, s, bi) = if planes then Planes.top(w0, s0, b0, gs, bt, b)
-                else quantize(astype(dequantize(w0, s0, b0, gs, bt), Dtype.BFloat16), groupSize, b)
+              val (w, s, bi) = quantize(astype(dequantize(w0, s0, b0, gs, bt), Dtype.BFloat16), groupSize, b)
               val r = Seq(s"$m.weight" -> w, s"$m.scales" -> s, s"$m.biases" -> bi)
               evalAll(r.map(_._2))
               // moved out of the inner scope, which frees the rest (the dense copy)
