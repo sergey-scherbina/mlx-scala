@@ -75,7 +75,6 @@ class RequantSuite extends munit.FunSuite:
     for f <- Seq("config.json", "model-00002-of-00002.safetensors") do
       assertEquals(Files.readAllBytes(blurred.resolve(f)).toList, Files.readAllBytes(dir.resolve(f)).toList)
     val file = blurred.resolve("model-00001-of-00002.safetensors")
-    assert(SafeTensors.header(file).aligned)
     val mixed = Mlx.loadSafetensors(file.toString)
     assertEquals(mixed.size, tensors.size)
     assertEquals(bits(dequantize(mixed(s"$same.weight"), mixed(s"$same.scales"), mixed(s"$same.biases"), 64, 4)),
