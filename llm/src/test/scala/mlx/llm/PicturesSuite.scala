@@ -34,7 +34,7 @@ class PicturesSuite extends munit.FunSuite:
         assertEquals((it.rows, it.cols), (8, 10))   // 320 × 240 → 320 × 256 (factor 32) → 16 × 20 patches, merged 8 × 10
         assertEquals(a.prompt.count(_ == pad), it.count)
         assertEquals(a.prompt.length, prompt.length - 1 + it.count)
-        assertEquals(it.features.shape.toSeq, Seq(it.count, 2048))
+        assertEquals(a.features.head.shape.toSeq, Seq(it.count, 2048))
         assert(a.prompt.sameElements(b.prompt))
         assert(!a.key.sameElements(b.key))
         assert(a.key.take(it.at).sameElements(a.prompt.take(it.at)))
