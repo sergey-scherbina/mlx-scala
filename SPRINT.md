@@ -16,12 +16,15 @@ the 64 rotary dims (head 256 × 0.25); image tokens `<|vision_start|><|image_pad
 patch grid; text after an image goes on from the image's largest position + 1 (a delta for every later token).
 
 ## Steps (each with its own check, then commit + push)
-1. [ ] Reference dump: a drawn graph PNG → the processor's pixel values and grid, the tower's output, the positions
+1. [x] Reference dump: a drawn graph PNG → the processor's pixel values and grid, the tower's output, the positions
        (t, h, w) of a prompt with it (`get_rope_index` without the model).
-2. [ ] Image decoding in okm.c by macOS ImageIO (PNG, JPEG, HEIC, GIF, TIFF) → RGB8; JVM and Native.
-3. [ ] Preprocessing: smart resize (multiples of 32, the processor's min/max pixels), normalize, patches in the
+2. [x] Decoding is the application's (macOS `sips` → BMP, `Picture.bmp`): no C, the gateway's libokm untouched.
+3. [x] Preprocessing: smart resize (multiples of 32, the processor's min/max pixels), normalize, patches in the
        processor's order; compared with the reference's pixel values.
-4. [ ] The tower (`Vision`): on the reference's own pixel values its output within bf16 noise of the reference's.
+4. [x] The tower (`Vision`): on the reference's own pixel values its output within bf16 noise of the reference's.
+   Done 1-4 (2026-12-30, `visionCheck`): patches and embedding EXACT; after block 0 cosine 0.999985 (one bf16
+   rounding), the features 0.9985-0.999 (27 blocks of it); a 640x480 picture 300 tokens in 0.3-1 s, the tower
+   loaded in 10 s (0.85 GB).
 5. [ ] Qwen4 with images: the placeholders' embeddings replaced, M-RoPE positions for chunks with images (the fast
        rope with the delta elsewhere), the indexer's keys alike; a prompt without images exactly as before (law).
 6. [ ] Chat + session: content parts with images → ids and features; the prefix cache keyed by the images too.
