@@ -145,7 +145,9 @@ final class PrefixStore(val dir: Path, model: Model, val budget: Long = 4L << 30
   /** a prefix written, unless there already or short; `short`: a short one too (`PrefixCache.add`: it was asked for
    * again) */
   def save(tokens: Array[Int], snapshot: Model.Snapshot, short: Boolean = false): Unit =
-    if (short || tokens.length >= minTokens) && !index.exists(_.tokens.sameElements(tokens)) then
+    // a prefix past a PICTURE (its tokens' keys negative, `Pictures.key`) stays in memory: its places are not on disk
+    if (short || tokens.length >= minTokens) && !tokens.exists(_ < 0)
+        && !index.exists(_.tokens.sameElements(tokens)) then
       KvCache.tableOf(snapshot) match
         case Some((offset, groups)) => saveBlocks(tokens, offset, groups)
         case None => saveDense(tokens, snapshot)

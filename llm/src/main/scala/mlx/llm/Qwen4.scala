@@ -1147,9 +1147,14 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
   /** A PICTURE in a sequence: its `rows` × `cols` tokens (`<|image_pad|>` in the prompt) from index `at` on take
    * `features` [rows·cols, hidden] (the vision tower's) in place of their embeddings, and M-RoPE positions; the
    * features are moved to the state, dropped once the prompt is read past them */
-  def picture(state: Model.State, at: Int, rows: Int, cols: Int, features: Arr): Unit =
+  override def picture(state: Model.State, at: Int, rows: Int, cols: Int, features: Arr): Unit =
     val st = state.asInstanceOf[Qwen4State]
-    st.places.add(at, rows, cols, features.moveTo(st.pictures))
+    st.places.spans.indexWhere(_.at == at) match
+      case -1 => st.places.add(at, rows, cols, features.retain(st.pictures))
+      // restored with it, partly read (a checkpoint inside it): its features again for the rest
+      case i if st.places.spans(i).features == null && st.offset < st.places.spans(i).end =>
+        st.places.spans = st.places.spans.updated(i, st.places.spans(i).copy(features = features.retain(st.pictures)))
+      case _ => ()
 
   /** the layer i's output on the streams, its state moved on */
   def layer(i: Int, x0: Arr, state: Qwen4State, ids: Array[Int])(using Scope): Arr =

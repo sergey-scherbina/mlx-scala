@@ -18,6 +18,10 @@ trait Model:
       owner: Scope): Model.Snapshot = snapshotOf(tensors, meta, owner)
   /** the next token's logits after `ids` [1, n], the state moved on by n */
   def logits(ids: Arr, state: Model.State)(using Scope): Arr
+  /** a PICTURE in the sequence: its tokens at..at + rows·cols, `features` [rows·cols, hidden] read in place of their
+   * embeddings (a handle of the caller's: the state keeps one of its own). Only a model that sees (Qwen4) */
+  def picture(state: Model.State, at: Int, rows: Int, cols: Int, features: Arr): Unit =
+    sys.error("this model sees no pictures")
   /** the tokens from..until of a prompt will be fed after those before them: what a model reads from the disk for them
    * may be read now, in the background. Only a hint: nothing is fed */
   def foresee(prompt: Array[Int], from: Int, until: Int): Unit = ()
