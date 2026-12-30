@@ -10,8 +10,8 @@ import mlx.Mlx.*
  */
 final class Beside(model: Model, prompt: Array[Int], most: Int, stops: Int => Boolean):
   private val state = model.newState()
-  private val made = Array.newBuilder[Int]
-  private var count = 0
+  // not an ArrayBuilder: its `result` may be asked once (again at a length of 16, 32, 64: a null, on Native a crash)
+  private val made = scala.collection.mutable.ArrayBuffer.empty[Int]
   private var next = -1
   private var fed = 0
   private var over = false
@@ -19,7 +19,7 @@ final class Beside(model: Model, prompt: Array[Int], most: Int, stops: Int => Bo
   var nanos = 0L
   var timed = 0
   def done: Boolean = over
-  def tokens: Array[Int] = made.result()
+  def tokens: Array[Int] = made.toArray
 
   private def feed(ids: Array[Int]): Unit =
     val s = new Scope
@@ -44,6 +44,6 @@ final class Beside(model: Model, prompt: Array[Int], most: Int, stops: Int => Bo
 
   private def take(): Unit =
     if stops(next) then over = true
-    else { made += next; count += 1; if count >= most then over = true }
+    else { made += next; if made.length >= most then over = true }
 
   def close(): Unit = state.close()

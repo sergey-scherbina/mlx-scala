@@ -21,6 +21,14 @@ class BesideSuite extends munit.FunSuite:
         assertEquals(b.tokens.toVector, want)
         assert(b.done && !b.steps(3) && b.timed > 0)
       finally b.close()
+      // asked again and again, at the lengths a builder's array is full
+      for n <- Seq(16, 32) do
+        val c = Beside(model, p, n, _ => false)
+        try
+          while c.steps(3) do assertEquals(c.tokens.toVector, c.tokens.toVector)
+          assertEquals(c.tokens.length, n)
+          assertEquals(c.tokens.toVector, c.tokens.toVector)
+        finally c.close()
       val few = Beside(model, p, 5, _ => false)
       try { while few.steps(3) do (); assertEquals(few.tokens.toVector, want.take(5)) } finally few.close()
     finally model.close()
