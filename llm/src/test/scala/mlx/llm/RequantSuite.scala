@@ -58,8 +58,17 @@ class RequantSuite extends munit.FunSuite:
     val m = s"${p}layers.0.mlp.switch_mlp.gate_proj"
     val byHand = Planes.top(tensors.toMap.apply(s"$m.weight"), tensors.toMap.apply(s"$m.scales"),
       tensors.toMap.apply(s"$m.biases"), 64, 4, 2)
-    assertEquals(dequantize(high(s"$m.weight"), high(s"$m.scales"), high(s"$m.biases"), 64, 2).toFloats.toList,
-      dequantize(byHand._1, byHand._2, byHand._3, 64, 2).toFloats.toList)
+    def bits(a: Arr) = contiguous(astype(a, Dtype.Float32)).toFloats.toList
+    // the codes read at scale 1, the scales and the biases: each as Planes.top makes it, bit for bit
+    val (one, none) = (floats(Array.fill(2 * 64 * 2)(1f), 2, 64, 2), floats(Array.fill(2 * 64 * 2)(0f), 2, 64, 2))
+    assertEquals(bits(dequantize(high(s"$m.weight"), one, none, 64, 2)), bits(dequantize(byHand._1, one, none, 64, 2)))
+    assertEquals(bits(high(s"$m.scales")), bits(byHand._2))
+    assertEquals(bits(high(s"$m.biases")), bits(byHand._3))
+    val same = s"${p}layers.1.mlp.switch_mlp.up_proj"
+    assertEquals(bits(dequantize(high(s"$same.weight"), high(s"$same.scales"), high(s"$same.biases"), 64, 4)),
+      bits(dequantize(tensors.toMap.apply(s"$same.weight"), tensors.toMap.apply(s"$same.scales"),
+        tensors.toMap.apply(s"$same.biases"), 64, 4)))
+    assert(SafeTensors.header(cut.resolve("model-00001-of-00002.safetensors")).aligned)
     val e2 = err(0, "gate_proj", 2); val e4 = err(1, "gate_proj", 4)
     assert(e2 < 0.5, s"2 bits: mean squared error $e2 against a unit-variance weight")
     assert(e2 > e4 * 4, s"2 bits ($e2) should be much worse than 4 ($e4)")
