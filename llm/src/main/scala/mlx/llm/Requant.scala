@@ -16,8 +16,8 @@ object Requant:
   private val projections = Vector("gate_proj", "up_proj", "down_proj")
 
   /** `bits(layer)`: that layer's experts' new width (2, 4 or 8: the widths a uint32 holds whole; 3, 5, 6 pack
-   * otherwise) */
-  def experts(dir: Path, out: Path, bits: Map[Int, Int], groupSize: Int = 64): Unit =
+   * otherwise). `planes`: the high bits of the codes there are (`Planes`; the group stays), not quantized again */
+  def experts(dir: Path, out: Path, bits: Map[Int, Int], groupSize: Int = 64, planes: Boolean = false): Unit =
     require(bits.values.forall(b => Set(2, 4, 8)(b)), s"widths 2, 4 and 8 only: ${bits.values.toSet}")
     Mlx.init()
     val config = Json.fromText(Files.readString(dir.resolve("config.json")))
@@ -48,10 +48,10 @@ object Requant:
             val inner = new Scope
             try
               given Scope = inner
-              val dense = astype(dequantize(tensors(s"$m.weight"), tensors(s"$m.scales"), tensors(s"$m.biases"), gs,
-                bt),
-                Dtype.BFloat16)
-              val (w, s, bi) = quantize(dense, groupSize, b)
+              val (w0, s0, b0) = (tensors(s"$m.weight"), tensors(s"$m.scales"), tensors(s"$m.biases"))
+              require(!planes || gs == groupSize, s"$m has groups of $gs: its planes keep them")
+              val (w, s, bi) = if planes then Planes.top(w0, s0, b0, gs, bt, b)
+                else quantize(astype(dequantize(w0, s0, b0, gs, bt), Dtype.BFloat16), groupSize, b)
               val r = Seq(s"$m.weight" -> w, s"$m.scales" -> s, s"$m.biases" -> bi)
               evalAll(r.map(_._2))
               // moved out of the inner scope, which frees the rest (the dense copy)

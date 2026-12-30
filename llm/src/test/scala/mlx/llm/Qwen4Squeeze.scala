@@ -9,8 +9,8 @@ import scala.jdk.CollectionConverters.*
  *     reference's 64 likeliest tokens), the share of tokens still picked, the mean log-prob. One line a layer in the
  *     TSV (resumable).
  *     `sbt "llmJVM/Test/runMain mlx.llm.qwen4Sensitivity 8 100 2"`
- *  2. `qwen4Squeezed tsv saveGB bits out`: the knapsack over the layers (KL added up) under the bytes `saveGB` less
- *     than all at the model's own width, and `Requant.experts` writing the model directory `out`. */
+ *  2. `qwen4Squeezed tsv saveGB bits out planes`: the knapsack over the layers (KL added up) under the bytes
+ *     `saveGB` less than all at the model's own width, and `Requant.experts` writing the model directory `out`. */
 private object Qwen4Held:
   val name = "mlx-community/Qwen4-35B-A3B-oQ4e-mtp"
   def tsv(bits: Int): Path =
@@ -88,7 +88,7 @@ private object Qwen4Held:
     print(s"layer $layer: $line")
   model.close()
 
-@main def qwen4Squeezed(tsv: String, saveGB: Double, bits: Int, out: String): Unit =
+@main def qwen4Squeezed(tsv: String, saveGB: Double, bits: Int, out: String, planes: Boolean): Unit =
   val dir = Models.snapshot(Qwen4Held.name).get
   val config = okay.effects.json.Json.fromText(Files.readString(dir.resolve("config.json")))
   val t = config.field("text_config").getOrElse(config)
@@ -98,7 +98,7 @@ private object Qwen4Held:
   val q = config("quantization")
   val (group, own) = (q("group_size").int, q("bits").int)
   val values = 3L * experts * expertDim * hidden
-  val sensitivity = Files.readAllLines(Paths.get(tsv)).asScala.map(_.split('\t'))
+  val sensitivity = Files.readAllLines(Paths.get(tsv)).asScala.filterNot(_.startsWith("#")).map(_.split('\t'))
     .map(a => a(0).toInt -> a(1).toDouble).toMap
   val layers = sensitivity.keys.toVector.sorted
   val full = Squeeze.bytes(values, group, own)
@@ -110,5 +110,5 @@ private object Qwen4Held:
   val chosen = layers.zip(pick).collect { case (l, 1) => l }
   println(f"layers at $bits bits: ${chosen.mkString(", ")}")
   println(f"saved ${chosen.length * (full - squeezed) / 1e9}%.2f GB, summed KL ${chosen.map(sensitivity).sum}%.5f")
-  Requant.experts(dir, Paths.get(out), chosen.map(_ -> bits).toMap, group)
+  Requant.experts(dir, Paths.get(out), chosen.map(_ -> bits).toMap, group, planes)
   println(s"written: $out")

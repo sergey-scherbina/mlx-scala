@@ -15,7 +15,7 @@ class SensitivitySuite extends munit.FunSuite:
       val n = ids.length - from
       val bend = (i: Int) => if bits > 0 then math.sin(i.toDouble) * 2 / bits else 0.0
       floats(Array.tabulate(n * vocab)(i => ((i * 37 % 101) / 20.0 + bend(i)).toFloat), n, vocab)(using s)
-    val of = Sensitivity((_, b) => bits = b, logits)
+    val of = Sensitivity((_, b, _) => bits = b, logits)
   private val ids = Array.tabulate(12)(_ * 7)
 
   test("fewer bits cost more, the model as it is nothing; the KL never above the whole distribution's"):

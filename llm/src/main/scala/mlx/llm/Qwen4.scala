@@ -446,8 +446,9 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
   @volatile private var squeezed: Map[Int, Experts] = Map.empty
   /** the experts of `layer` read back to dense and quantized again at `bits` (the same group), for the passes that run on
    * the mapped weights (a prompt, a teacher-forced run — NOT the hot cache's decode, which reads the files); `bits` 0
-   * gives the layer back as it was. What `qwen4Sensitivity` measures (`Squeeze`, `Requant` write the result) */
-  def squeezeExperts(layer: Int, bits: Int): Unit =
+   * gives the layer back as it was. What `qwen4Sensitivity` measures (`Squeeze`, `Requant` write the result).
+   * `planes`: the high bits of the codes there are instead (`Planes`) */
+  def squeezeExperts(layer: Int, bits: Int, planes: Boolean = false): Unit =
     squeezed.get(layer).foreach { e =>
       squeezed -= layer
       Seq(e._1, e._2, e._3).foreach(t => Seq(t._1, t._2, t._3).foreach(own.release))
@@ -457,8 +458,8 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
         val inner = new Scope
         try
           given Scope = inner
-          val dense = astype(dequantize(t._1, t._2, t._3, t._4, t._5), Dtype.BFloat16)
-          val (w, s, b) = quantize(dense, t._4, bits)
+          val (w, s, b) = if planes then Planes.top(t._1, t._2, t._3, t._4, t._5, bits)
+            else quantize(astype(dequantize(t._1, t._2, t._3, t._4, t._5), Dtype.BFloat16), t._4, bits)
           evalAll(Seq(w, s, b))
           (w.moveTo(own), s.moveTo(own), b.moveTo(own), t._4, bits)
         finally inner.close()
