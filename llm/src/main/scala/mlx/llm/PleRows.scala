@@ -13,7 +13,7 @@ import mlx.Mlx.*
  * time and a row read once still moves. A step (`step`) runs on the MLX thread; between steps the model is its own
  * (the changes are in force only during a step).
  */
-final class PleRows(model: Qwen4, lr: Float, decay: Float = 0f):
+final class PleRows(model: Qwen4, lr: Float, decay: Float = 0f, answerOnly: Boolean = false):
   private val (layers, width) = model.pleLayersWidth
   private val change: Map[Int, java.util.HashMap[Long, Array[Float]]] =
     layers.map(i => i -> java.util.HashMap[Long, Array[Float]]()).toMap
@@ -34,10 +34,13 @@ final class PleRows(model: Qwen4, lr: Float, decay: Float = 0f):
   /** one step on `ids` (the loss on the tokens from `from` on): the loss before the step */
   def step(ids: Array[Int], from: Int): Float = during {
     val (loss, grads) = model.pleGradient(ids, from)
+    // ANSWER ONLY (`answerOnly`): the rows the prompt alone reads stay as the table has them — an instruction and a
+    // template the same in every window moved most and bent the start of every answer ("The: the", 2026-12-30)
+    val own = if answerOnly then Some(model.pleRowsFrom(ids, from)) else None
     for (layer, (rows, g)) <- grads do
       val ch = change(layer)
       val sq = squares(layer)
-      for k <- rows.indices do
+      for k <- rows.indices if own.forall(_(layer).contains(rows(k))) do
         val r = rows(k)
         var s = 0.0
         var j = 0
