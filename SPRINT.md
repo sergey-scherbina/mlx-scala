@@ -28,7 +28,7 @@ patch grid; text after an image goes on from the image's largest position + 1 (a
 5. [x] Qwen4 with images: the placeholders' embeddings replaced, M-RoPE positions for chunks with images (the fast
        rope with the delta elsewhere), the indexer's keys alike; a prompt without images exactly as before (law).
 6. [x] Chat + session: content parts with images → ids and features; the prefix cache keyed by the images too.
-7. [ ] okay-mlx: `image_url` (data: URL or a local file) on /v1/chat/completions; the size of an image held.
+7. [x] okay-mlx: `image_url` (data: URL or a local file) on /v1/chat/completions; the size of an image held.
 8. [ ] Measured on drawings and graphs: right answers by a person's look, seconds an image.
 # SPRINT — mlx-scala: Qwen4-35B-A3B
 
