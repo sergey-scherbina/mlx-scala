@@ -42,11 +42,17 @@ object Timing:
 final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int => Boolean,
     cache: PrefixCache | Null = null, marks: Seq[Int] = Nil, sampling: Sampling = Sampling.Greedy,
     guesses: Int = 0, port: Port | Null = null, anchors: Set[Int] = Set.empty, drafts: Int = 0,
-    batch: Batch | Null = null, prepare: Model.State => Unit = Session.asIs):
+    batch: Batch | Null = null, prepare: Model.State => Unit = Session.asIs, pictures: Pictures | Null = null):
+  // the prompt as the cache knows it: a picture's pads its own (`Pictures.key`)
+  private val keyed = if pictures == null || pictures.nn.isEmpty then prompt else pictures.nn.key
   if batch != null then batch.nn.join(this)
   private var state: Model.State | Null = null
   // a state made or restored for this session: `prepare` puts on what is its own (Qwen4: the PLE rows learned)
-  private def made(s: Model.State): Model.State = { prepare(s); s }
+  // and the prompt's pictures put on it
+  private def made(s: Model.State): Model.State =
+    prepare(s)
+    if pictures != null then pictures.nn.place(model, s)
+    s
   private var cached = 0
   /** TWINS: when set (and a cache is there), the state of all but the prompt's last token is kept in the cache as
    * soon as it is fed, so a session of the very same prompt restores it instead of feeding the prompt again */
@@ -224,7 +230,7 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
   private def prefillChunk(chunk: Int): Boolean =
       if at < 0 then
         sampling.seed.foreach(Mlx.randomSeed)
-        val reused = if cache == null then None else cache.nn.lookup(prompt, atOrPast = model.canTruncate)
+        val reused = if cache == null then None else cache.nn.lookup(keyed, atOrPast = model.canTruncate)
         state = made(reused.fold(model.newState())((_, snap) => model.restore(snap)))
         at = reused.fold(0)(_._1)
         // a snapshot at or past the prompt's end: cut back to all but its last token (the first step's)
@@ -232,7 +238,7 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
           if state.nn.truncate(prompt.length - 1) then at = prompt.length - 1
           else
             val old = state.nn
-            cache.nn.lookup(prompt) match
+            cache.nn.lookup(keyed) match
               case Some((m, snap)) => state = made(model.restore(snap)); at = m
               case None => state = made(model.newState()); at = 0
             old.close()
@@ -242,7 +248,7 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
       // ANOTHER SESSION may have computed a longer prefix since this one began (two agents, one system prompt): at a
       // chunk boundary adopt it - the state replaced, the work after it done again from there, the cached count its
       if cache != null && chunksFed > 0 && chunksFed % Session.relookEvery == 0 then
-        cache.nn.lookup(prompt) match
+        cache.nn.lookup(keyed) match
           case Some((m, snap)) if m > at =>
             val old = state.nn
             state = made(model.restore(snap))
@@ -264,14 +270,14 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
         at += m
         chunksFed += 1
         if shareEnd && cache != null && prompt.length - at == 1 && at != next then
-          cache.nn.add(prompt.take(at), state.nn.snapshot())
+          cache.nn.add(keyed.take(at), state.nn.snapshot())
         if at == next && cache != null then
           val mark = marks.contains(at)
-          cache.nn.add(prompt.take(at), state.nn.snapshot(), durable = marks.headOption.contains(at))
+          cache.nn.add(keyed.take(at), state.nn.snapshot(), durable = marks.headOption.contains(at))
           // a CHECKPOINT (not a mark) replaces the one before it: a long prompt keeps its latest place, not each
           if !mark then
             if checkpoint != null then cache.nn.remove(checkpoint.nn)
-            checkpoint = prompt.take(at)
+            checkpoint = keyed.take(at)
       measure()
       prompt.length - at > 1
 
@@ -383,7 +389,7 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
 
   /** the state as it is now kept, for the prompt and the tokens fed */
   private def keepNow(): Unit =
-    cache.nn.add(prompt ++ fed, state.nn.snapshot())
+    cache.nn.add(keyed ++ fed, state.nn.snapshot())
 
   /** WHAT ITS STATE HOLDS on the GPU (`Model.Bytes`), as of its last prefill chunk or its last 32nd token: set on the
    * MLX thread, read on any (a status reads it, never the arrays) */

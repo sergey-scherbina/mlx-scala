@@ -19,7 +19,7 @@ final case class Qwen4Config(
     indexerHeads: Int, indexerKvHeads: Int, indexerHeadDim: Int, indexerBudget: Int, indexerCompress: Int,
     pleLayers: Vector[Int], pleDim: Int, pleConvKernel: Int, ngramSize: Int, headsPerNgram: Int,
     ngramShards: Int, ngramVocabBase: Long, vocabDivisor: Int, eos: Vector[Int], ngramEos: Int,
-    groupSize: Int, bits: Int, quantized: Map[String, (Int, Int)]):
+    groupSize: Int, bits: Int, quantized: Map[String, (Int, Int)], mrope: Vector[Int] = Vector.empty):
   def linear(i: Int): Boolean = layerTypes(i) == "linear_attention"
   /** the layers (0-based) that have a PLE: the config lists them 1-based */
   def hasPle(i: Int): Boolean = pleLayers.contains(i + 1)
@@ -51,7 +51,9 @@ object Qwen4Config:
       int("heads_per_ngram", 8), int("split_ngram_parts", 128),
       t.field("ngram_vocab_size_base").map(_.double.toLong).getOrElse(10000000L),
       int("make_ngram_vocab_size_divisible_by", 512), eos,
-      t.field("eos_token_id").map(v => scala.util.Try(v.list.head.int).getOrElse(v.int)).getOrElse(eos.head), q("group_size").int, q("bits").int, overrides)
+      t.field("eos_token_id").map(v => scala.util.Try(v.list.head.int).getOrElse(v.int)).getOrElse(eos.head),
+      q("group_size").int, q("bits").int, overrides,
+      rope.field("mrope_section").map(_.list.map(_.int).toVector).getOrElse(Vector.empty))
 
 /** the tensors Qwen4 reads, by name: THE LIST the loader is checked against the checkpoint's index with */
 object Qwen4Names:
@@ -187,7 +189,8 @@ object Qwen4:
   def readAhead: Boolean = !sys.env.get("MLX_SCALA_READ_AHEAD").contains("0")
   /** a state kept: each layer's cache (KV or linear), each PLE layer's and each indexer's */
   final class Snapshot(val snaps: Vector[KvCache.Snap | LinearState.Snap], val ple: Map[Int, PleState.Snap],
-      val index: Map[Int, IndexState.Snap], owner: Scope | Null = null) extends Model.Snapshot:
+      val index: Map[Int, IndexState.Snap], owner: Scope | Null = null,
+      val places: Vector[Span] = Vector.empty) extends Model.Snapshot:
     val bytes: Long = snaps.map { case k: KvCache.Snap => k.bytes; case l: LinearState.Snap => l.bytes }.sum +
       ple.values.map(_.bytes).sum + index.values.map(_.bytes).sum
     override def kvSnaps: Vector[KvCache.Snap] = snaps.collect { case k: KvCache.Snap => k }
@@ -307,6 +310,8 @@ final class IndexState:
   private var late: Arr | Null = null
   var blocks: Arr | Null = null
   var count = 0
+  /** the sequence's pictures (its state's): the rotary positions of its tokens */
+  var places: Places | Null = null
   private def held(a: Arr | Null): Int = if a == null then 0 else a.dim(1)
   private def put(r: Arr | Null, l: Arr | Null): Unit =
     val old = Seq(raw, late).filter(a => a != null && !(a eq r) && !(a eq l))
@@ -370,7 +375,13 @@ object IndexState:
 /** Qwen4's state: a layer's cache (linear state or KV) and each PLE and indexer layer's */
 final class Qwen4State(val caches: Vector[LinearState | LongKv], val ple: Map[Int, PleState],
     val index: Map[Int, IndexState], ratio: Int) extends Model.State:
+  /** its pictures: where their tokens are, their vectors until read, every token's rotary position */
+  val places: Places = Places()
+  index.values.foreach(_.places = places)
+  /** the pictures' vectors, held until the prompt is read past them */
+  private[llm] val pictures = new Scope
   def close(): Unit =
+    pictures.close()
     caches.foreach { case c: LongKv => c.close(); case l: LinearState => l.close() }
     ple.values.foreach(_.close())
     index.values.foreach(_.close())
@@ -380,7 +391,8 @@ final class Qwen4State(val caches: Vector[LinearState | LongKv], val ple: Map[In
       .foldLeft(Model.Bytes(0L, 0L, 0L))(_ + _) + Model.Bytes(0L, 0L, ple.values.map(_.bytes).sum + index.values.map(_.bytes).sum)
   def snapshot(): Model.Snapshot = Qwen4.Snapshot(
     caches.map { case c: LongKv => c.snapshot(); case l: LinearState => l.snapshot() },
-    ple.view.mapValues(_.snapshot()).toMap, index.view.mapValues(_.snapshot()).toMap)
+    ple.view.mapValues(_.snapshot()).toMap, index.view.mapValues(_.snapshot()).toMap,
+    places = places.spans.map(_.copy(features = null)))
   // where it is now: the KV caches' offsets, the recurrent, PLE and indexer states as they are (held: arrays do not
   // change). From here a pass of several tokens is recorded (each position's state), to go back to any of them: a
   // guess not taken costs no second pass
@@ -936,14 +948,20 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
       val raw = idx.rawOf(from * ratio, complete * ratio)
       val mean = astype(multiply(sum(reshape(astype(raw, Dtype.Float32), 1, m, ratio, d), 2), scalar(1f / ratio)),
         raw.dtype)
-      val fresh = rope(reshape(headNorm(mean, l.indexKNorm), 1, 1, m, d), ropeDims, false, ropeTheta, ratio.toFloat, from)
+      val normed = reshape(headNorm(mean, l.indexKNorm), 1, 1, m, d)
+      // a block rotated at its first token's position: its index × ratio, or where the pictures put that token
+      val pl = idx.places
+      val fresh =
+        if pl == null || pl.isEmpty then rope(normed, ropeDims, false, ropeTheta, ratio.toFloat, from)
+        else Places.rope(normed, Array.concat((from until complete).map(b => pl.positions(b * ratio, 1))*), ropeDims,
+          ropeTheta, ropeSelector)
       val blocks0 = idx.blocks
       idx.blocks = Qwen4.kept(if blocks0 == null then fresh else concatenate(Seq(blocks0.nn, fresh), 2), n)
         .moveTo(idx.scope)
       if blocks0 != null then idx.scope.release(blocks0.nn)
       idx.count = complete
-    val query = rope(transpose(headNorm(slice(qk, Seq(0, 0, 0, 0), Seq(1, n, indexerHeads, d)), l.indexQNorm), 0, 2, 1, 3),
-      ropeDims, false, ropeTheta, 1f, offset)
+    val query = roped(transpose(headNorm(slice(qk, Seq(0, 0, 0, 0), Seq(1, n, indexerHeads, d)), l.indexQNorm), 0, 2, 1,
+      3), offset, idx.places)
     val keys = transpose(astype(idx.blocks.nn, Dtype.Float32), 0, 1, 3, 2) // [1, 1, d, B]
     divide(sum(maximum(matmul(astype(query, Dtype.Float32), keys), scalar(0f)), 1), scalar(math.sqrt(d).toFloat))
 
@@ -1076,9 +1094,9 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
     val qg = reshape(l.q(x), 1, n, heads, 2 * headDim)
     val q = slice(qg, Seq(0, 0, 0, 0), Seq(1, n, heads, headDim))
     val gate = reshape(slice(qg, Seq(0, 0, 0, headDim), Seq(1, n, heads, 2 * headDim)), 1, n, heads * headDim)
-    val qs = rope(transpose(headNorm(q, l.qNorm), 0, 2, 1, 3), ropeDims, false, ropeTheta, 1f, offset)
-    val ks = rope(transpose(headNorm(reshape(l.k(x), 1, n, kvHeads, headDim), l.kNorm), 0, 2, 1, 3), ropeDims, false,
-      ropeTheta, 1f, offset)
+    val pl = if idx == null then null else idx.places
+    val qs = roped(transpose(headNorm(q, l.qNorm), 0, 2, 1, 3), offset, pl)
+    val ks = roped(transpose(headNorm(reshape(l.k(x), 1, n, kvHeads, headDim), l.kNorm), 0, 2, 1, 3), offset, pl)
     val vs = transpose(reshape(l.v(x), 1, n, kvHeads, headDim), 0, 2, 1, 3)
     cache.add(ks, vs)
     val scale = (1.0 / math.sqrt(headDim)).toFloat
@@ -1124,9 +1142,9 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
       val qg = rowOf(qgAll, r)
       val q = slice(qg, Seq(0, 0, 0, 0), Seq(1, n, heads, headDim))
       val gate = reshape(slice(qg, Seq(0, 0, 0, headDim), Seq(1, n, heads, 2 * headDim)), 1, n, heads * headDim)
-      val qs = rope(transpose(headNorm(q, l.qNorm), 0, 2, 1, 3), ropeDims, false, ropeTheta, 1f, offset)
-      val ks = rope(transpose(headNorm(reshape(rowOf(kAll, r), 1, n, kvHeads, headDim), l.kNorm), 0, 2, 1, 3), ropeDims,
-        false, ropeTheta, 1f, offset)
+      val qs = roped(transpose(headNorm(q, l.qNorm), 0, 2, 1, 3), offset, idx.places)
+      val ks = roped(transpose(headNorm(reshape(rowOf(kAll, r), 1, n, kvHeads, headDim), l.kNorm), 0, 2, 1, 3), offset,
+        idx.places)
       val vs = transpose(reshape(rowOf(vAll, r), 1, n, kvHeads, headDim), 0, 2, 1, 3)
       cache.add(ks, vs)
       val a =
@@ -1141,10 +1159,42 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
     }
     l.o(concatenate(outs, 1))
 
-  /** the streams [1, n, hc·H] of ids [1, n]: the embedding, tiled */
-  def embedStreams(ids: Arr)(using Scope): Arr =
-    val e = reshape(embed.rows(reshape(ids, ids.dim(1))), 1, ids.dim(1), hidden)
+  /** the streams [1, n, hc·H] of ids [1, n]: the embedding, tiled — where a picture's tokens are (indices from `at`
+   * on in `places`), the picture's vectors in place of their embeddings */
+  def embedStreams(ids: Arr, at: Int = 0, places: Places | Null = null)(using Scope): Arr =
+    val n = ids.dim(1)
+    var e = reshape(embed.rows(reshape(ids, n)), 1, n, hidden)
+    if places != null then
+      for s <- places.spans if s.features != null && s.at < at + n && s.end > at do
+        val from = math.max(s.at, at); val until = math.min(s.end, at + n)
+        val rows = slice(s.features.nn, Seq(from - s.at, 0), Seq(until - s.at, hidden))
+        e = sliceUpdate(e, reshape(astype(rows, e.dtype), 1, until - from, hidden), Seq(0, from - at, 0),
+          Seq(1, until - at, hidden))
     concatenate(Seq.fill(hcCount)(e), -1)
+
+  /** the rotary selector of each frequency (M-RoPE's interleaved sections; none: all by the one position) */
+  private lazy val ropeSelector: Array[Int] =
+    Places.selector(if mrope.nonEmpty then mrope else Vector(ropeDims / 2), ropeDims / 2)
+
+  /** RoPE of x [1, h, n, d] at the tokens offset.. of a sequence whose pictures are `places`: MLX's rope where they
+   * are all text (shifted by the pictures before them), explicit M-RoPE where a picture is among them */
+  private def roped(x: Arr, offset: Int, places: Places | Null)(using Scope): Arr =
+    if places == null || places.isEmpty then rope(x, ropeDims, false, ropeTheta, 1f, offset)
+    else places.plain(offset, x.dim(2)) match
+      case Some(d) => rope(x, ropeDims, false, ropeTheta, 1f, offset + d)
+      case None => Places.rope(x, places.positions(offset, x.dim(2)), ropeDims, ropeTheta, ropeSelector)
+
+  /** A PICTURE in a sequence: its `rows` × `cols` tokens (`<|image_pad|>` in the prompt) from index `at` on take
+   * `features` [rows·cols, hidden] (the vision tower's) in place of their embeddings, and M-RoPE positions; the
+   * features are moved to the state, dropped once the prompt is read past them */
+  override def picture(state: Model.State, at: Int, rows: Int, cols: Int, features: Arr): Unit =
+    val st = state.asInstanceOf[Qwen4State]
+    st.places.spans.indexWhere(_.at == at) match
+      case -1 => st.places.add(at, rows, cols, features.retain(st.pictures))
+      // restored with it, partly read (a checkpoint inside it): its features again for the rest
+      case i if st.places.spans(i).features == null && st.offset < st.places.spans(i).end =>
+        st.places.spans = st.places.spans.updated(i, st.places.spans(i).copy(features = features.retain(st.pictures)))
+      case _ => ()
 
   /** the layer i's output on the streams, its state moved on */
   def layer(i: Int, x0: Arr, state: Qwen4State, ids: Array[Int])(using Scope): Arr =
@@ -1390,7 +1440,9 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
     var kept = Vector.empty[Arr]
     var h: Arr | Null = null
     for part <- ids.grouped(Qwen4.chunk) do
-      var x = Scope(s)(embedStreams(ints(part, 1, part.length)))
+      val at = states.offset
+      var x = Scope(s)(embedStreams(ints(part, 1, part.length), at, states.places))
+      if !states.places.isEmpty then states.places.readPast(at + part.length, states.pictures)
       for i <- 0 until layers do
         val prev = x
         x = Scope(s)(layer(i, prev, states, part))
@@ -1476,6 +1528,7 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
     }
     st.ple.foreach((i, p) => p.restore(sn.ple(i)))
     st.index.foreach((i, x) => x.restore(sn.index(i)))
+    st.places.spans = sn.places
     st
   def snapshotOf(tensors: Map[String, Arr], meta: Map[String, String], owner: Scope): Model.Snapshot =
     Qwen4.Snapshot(
