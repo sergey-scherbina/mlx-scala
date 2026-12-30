@@ -1,3 +1,32 @@
+# SPRINT — mlx-scala: Qwen4 sees (drawings, graphs), branch `vision`
+
+Goal (2026-12-30, the owner: "сделай работу с графами и чертежами"): an image in a chat — a function's graph, a
+geometry drawing, a table photographed — read by Qwen4's own vision tower, then answered by the model on :8090
+(okay-mlx, OpenAI `image_url` parts). Nothing of it existed: mlx-scala read the language model alone.
+
+Reference: mlx_vlm (LM Studio's python, as the Qwen4 port): `qwen4_exp/vision.py` = `qwen3_vl.VisionModel`,
+`qwen3_5/language.py` `get_rope_index`, `rope_utils.py` (M-RoPE, interleaved), `qwen3_vl/processing_qwen3_vl.py`.
+Scripts and dumps in ~/work/my/okay-desk-private/qwen4/ (outside git). NEVER a second Qwen4: the reference runs the
+vision tower alone (its weights, 0.85 GB), the language side is checked by laws and inside the gateway.
+
+Facts: tower = 27 blocks, hidden 1152, 16 heads, MLP 4304 gelu(tanh), LayerNorm with bias; patch 16, temporal 2
+(an image is its frame twice), learned positions 48×48 (`pos_embed`, interpolated to the grid), 2D rotary; merger
+2×2 → 2048; no deepstack; all BF16. Text side: M-RoPE interleaved, sections [11, 11, 10] over the 32 frequencies of
+the 64 rotary dims (head 256 × 0.25); image tokens `<|vision_start|><|image_pad|>×N<|vision_end|>`, N = h·w/4 of the
+patch grid; text after an image goes on from the image's largest position + 1 (a delta for every later token).
+
+## Steps (each with its own check, then commit + push)
+1. [ ] Reference dump: a drawn graph PNG → the processor's pixel values and grid, the tower's output, the positions
+       (t, h, w) of a prompt with it (`get_rope_index` without the model).
+2. [ ] Image decoding in okm.c by macOS ImageIO (PNG, JPEG, HEIC, GIF, TIFF) → RGB8; JVM and Native.
+3. [ ] Preprocessing: smart resize (multiples of 32, the processor's min/max pixels), normalize, patches in the
+       processor's order; compared with the reference's pixel values.
+4. [ ] The tower (`Vision`): on the reference's own pixel values its output within bf16 noise of the reference's.
+5. [ ] Qwen4 with images: the placeholders' embeddings replaced, M-RoPE positions for chunks with images (the fast
+       rope with the delta elsewhere), the indexer's keys alike; a prompt without images exactly as before (law).
+6. [ ] Chat + session: content parts with images → ids and features; the prefix cache keyed by the images too.
+7. [ ] okay-mlx: `image_url` (data: URL or a local file) on /v1/chat/completions; the size of an image held.
+8. [ ] Measured on drawings and graphs: right answers by a person's look, seconds an image.
 # SPRINT — mlx-scala: Qwen4-35B-A3B
 
 Goal: `Qwen4.load(dir)` runs mlx-community/Qwen4-35B-A3B-oQ4e-mtp on a 36 GiB Mac — n-gram table on SSD (20 GiB
