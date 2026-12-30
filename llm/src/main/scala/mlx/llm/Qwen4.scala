@@ -1216,6 +1216,15 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
     ples.map((i, p) => i -> NGram.rows(config, p.index, Array.fill(ngramSize - 1)(ngramEos), ids, ngramEos).flatten
       .distinct)
 
+  /** the rows each PLE layer reads at the positions from `from` on: an answer's own, not its prompt's */
+  def pleRowsFrom(ids: Array[Int], from: Int): Map[Int, java.util.HashSet[Long]] =
+    ples.map { (i, p) =>
+      val set = java.util.HashSet[Long]()
+      NGram.rows(config, p.index, Array.fill(ngramSize - 1)(ngramEos), ids, ngramEos).drop(from)
+        .foreach(_.foreach(r => set.add(r)))
+      i -> set
+    }
+
   /** the changes of rows in force (by PLE layer; empty: the table as it is), to put on and take off as an adapter */
   def pleChanges: Map[Int, java.util.Map[Long, Array[Float]]] =
     ples.flatMap((i, p) => Option(p.changes).map(c => i -> c.nn))
