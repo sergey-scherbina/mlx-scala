@@ -72,13 +72,14 @@ class RequantSuite extends munit.FunSuite:
     // expert 1 exact, expert 0 coarse, both in the 4-bit format: the exact bits, and the 2-bit file's numbers
     val blurred = out.resolveSibling("blurred")
     Requant.blurred(dir, blurred, Map(0 -> Set(1)))
-    assertEquals(Json.fromText(Files.readString(blurred.resolve("config.json")))("experts_of_layers").list.map(_.int)
-      .toList, List(0))
-    assert(!Files.exists(blurred.resolve("model-00002-of-00002.safetensors")))
+    for f <- Seq("config.json", "model-00002-of-00002.safetensors") do
+      assertEquals(Files.readAllBytes(blurred.resolve(f)).toList, Files.readAllBytes(dir.resolve(f)).toList)
     val file = blurred.resolve("model-00001-of-00002.safetensors")
     assert(SafeTensors.header(file).aligned)
     val mixed = Mlx.loadSafetensors(file.toString)
-    assertEquals(mixed.size, 9)
+    assertEquals(mixed.size, tensors.size)
+    assertEquals(bits(dequantize(mixed(s"$same.weight"), mixed(s"$same.scales"), mixed(s"$same.biases"), 64, 4)),
+      bits(dequantize(high(s"$same.weight"), high(s"$same.scales"), high(s"$same.biases"), 64, 4)))
     for proj <- Seq("gate_proj", "up_proj", "down_proj") do
       val m = s"${p}layers.0.mlp.switch_mlp.$proj"
       def expert(t: collection.Map[String, Arr], e: Int, width: Int) =
