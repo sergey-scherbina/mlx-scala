@@ -13,7 +13,7 @@ import mlx.Mlx.*
  * tokens from `from` on: exact over the reference's 64 likeliest tokens and "any other" as one more (so never below 0,
  * and never above the whole distribution's).
  */
-final class Sensitivity(squeeze: (Int, Int) => Unit, logits: (Array[Int], Int, Scope) => Arr):
+final class Sensitivity(squeeze: (Int, Int, Boolean) => Unit, logits: (Array[Int], Int, Scope) => Arr):
   import Sensitivity.*
 
   /** the model's own distributions of a window: what the squeezed ones are held against */
@@ -30,11 +30,12 @@ final class Sensitivity(squeeze: (Int, Int) => Unit, logits: (Array[Int], Int, S
     finally s.close()
 
   /** `layer`'s experts at `bits` on the reference's window; the layer is as it was when this returns or throws.
-   * `bits` 0: the layer as it is — 0 but for rounding, what says that the model was given back */
-  def cost(ref: Reference, layer: Int, bits: Int): Cost =
+   * `bits` 0: the layer as it is — 0 but for rounding, what says that the model was given back.
+   * `planes`: the high bits of the codes there are (`Planes`), not the weights quantized again */
+  def cost(ref: Reference, layer: Int, bits: Int, planes: Boolean = false): Cost =
     val s = new Scope
     try
-      if bits > 0 then squeeze(layer, bits)
+      if bits > 0 then squeeze(layer, bits, planes)
       given Scope = s
       val lp = logProbs(ref.ids, ref.from, s)
       val n = lp.dim(0)
@@ -44,7 +45,7 @@ final class Sensitivity(squeeze: (Int, Int) => Unit, logits: (Array[Int], Int, S
       val agree = (0 until n).count(i => picks(i) == ref.picks(i))
       Cost(kl(ref.logp, there, ref.k), agree.toDouble / n, said.map(_.toDouble).sum / n, n)
     finally
-      try s.close() finally if bits > 0 then squeeze(layer, 0)
+      try s.close() finally if bits > 0 then squeeze(layer, 0, false)
 
   /** the log-probabilities of the tokens after each of `ids` from `from` - 1 on: [n - from, V] */
   private def logProbs(ids: Array[Int], from: Int, s: Scope): Arr =
@@ -65,7 +66,7 @@ object Sensitivity:
   final case class Cost(kl: Double, agree: Double, logp: Double, places: Int)
 
   def of(model: Qwen4): Sensitivity =
-    Sensitivity(model.squeezeExperts(_, _), (ids, from, s) => model.answerLogits(ids, from)(using s))
+    Sensitivity(model.squeezeExperts(_, _, _), (ids, from, s) => model.answerLogits(ids, from)(using s))
 
   /** the mean over the places of KL(p || q), `p` and `q` log-probabilities of the same `k` tokens a place, the rest of
    * each distribution one more outcome */
