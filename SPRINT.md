@@ -29,7 +29,7 @@ patch grid; text after an image goes on from the image's largest position + 1 (a
        rope with the delta elsewhere), the indexer's keys alike; a prompt without images exactly as before (law).
 6. [x] Chat + session: content parts with images → ids and features; the prefix cache keyed by the images too.
 7. [x] okay-mlx: `image_url` (data: URL or a local file) on /v1/chat/completions; the size of an image held.
-8. [ ] Measured on drawings and graphs: right answers by a person's look, seconds an image.
+8. [x] Measured on drawings and graphs: right answers by a person's look, seconds an image.
 # SPRINT — mlx-scala: Qwen4-35B-A3B
 
 Goal: `Qwen4.load(dir)` runs mlx-community/Qwen4-35B-A3B-oQ4e-mtp on a 36 GiB Mac — n-gram table on SSD (20 GiB
