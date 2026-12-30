@@ -13,7 +13,7 @@ import mlx.Mlx.*
  * time and a row read once still moves. A step (`step`) runs on the MLX thread; between steps the model is its own
  * (the changes are in force only during a step).
  */
-final class PleRows(model: Qwen4, lr: Float):
+final class PleRows(model: Qwen4, lr: Float, decay: Float = 0f):
   private val (layers, width) = model.pleLayersWidth
   private val change: Map[Int, java.util.HashMap[Long, Array[Float]]] =
     layers.map(i => i -> java.util.HashMap[Long, Array[Float]]()).toMap
@@ -45,11 +45,30 @@ final class PleRows(model: Qwen4, lr: Float):
         val acc = Option(sq.get(r)).fold(0f)(_.floatValue) + (s / width).toFloat
         sq.put(r, acc)
         val c = Option(ch.get(r)).getOrElse { val a = new Array[Float](width); ch.put(r, a); a }
+        // DECAY (L2 on the change, `decay`): a row the text reads again is pulled back toward the table as it was,
+        // so what stays is what many windows agree on, not what one window wants
+        if decay > 0f then
+          j = 0
+          while j < width do { g(k * width + j) += decay * c(j); j += 1 }
         val by = (lr / math.sqrt(acc + 1e-12)).toFloat
         j = 0
         while j < width do { c(j) -= by * g(k * width + j); j += 1 }
     loss
   }
+
+  /** the changes now, copied: to come back to (`restore`) — the best of a training kept, not its last */
+  def snapshot(): Map[Int, java.util.HashMap[Long, Array[Float]]] =
+    change.map { (i, m) =>
+      val c = java.util.HashMap[Long, Array[Float]](m.size * 2)
+      m.forEach((r, v) => c.put(r, v.clone()))
+      i -> c
+    }
+
+  /** the changes as `snapshot` had them */
+  def restore(s: Map[Int, java.util.HashMap[Long, Array[Float]]]): Unit =
+    for (i, m) <- change do
+      m.clear()
+      s.get(i).foreach(c => c.forEach((r, v) => m.put(r, v.clone())))
 
   /** the loss of `ids` from `from` on with the changes so far (no step) */
   def loss(ids: Array[Int], from: Int): Float = during(model.pleLoss(ids, from))
