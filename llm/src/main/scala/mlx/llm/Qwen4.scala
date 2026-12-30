@@ -492,12 +492,15 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
    * this one's: mapped from its files, no memory until a pass runs on them, and then the OS's to take back.
    * What compares a squeezed model with this one where two do not fit (`Beside`) */
   def expertsOf(dir: Path): Qwen4.Others =
-    val there = Qwen4Config(Json.fromText(Files.readString(dir.resolve("config.json"))))
+    val config = Json.fromText(Files.readString(dir.resolve("config.json")))
+    val there = Qwen4Config(config)
+    // a directory of experts alone (`Requant.blurred`) names its layers: their width is the model's own
+    val named = config.field("experts_of_layers").fold(Set.empty[Int])(_.list.map(_.int).toSet)
     require(there.layers == layers && there.experts == experts && there.expertDim == expertDim, s"$dir: another model")
     val scope = new Scope
     try
       given Scope = scope
-      val differ = (0 until layers).filter { i =>
+      val differ = (0 until layers).filter { i => named(i) ||
         there.quantized.getOrElse(s"${hotName(i)}.up_proj", (there.groupSize, there.bits)) !=
           quantized.getOrElse(s"${hotName(i)}.up_proj", (groupSize, bits)) }
       val prefixes = differ.map(hotName).toSet

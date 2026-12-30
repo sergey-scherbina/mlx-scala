@@ -112,3 +112,13 @@ private object Qwen4Held:
   println(f"saved ${chosen.length * (full - squeezed) / 1e9}%.2f GB, summed KL ${chosen.map(sensitivity).sum}%.5f")
   Requant.experts(dir, Paths.get(out), chosen.map(_ -> bits).toMap, group, planes)
   println(s"written: $out")
+
+/** `counts`: how often each expert was asked, a list a layer (okay-mlx's `/admin/against` `"counts"`); the `k` asked
+ * most in each layer stay exact, the others are coarse, into `out`. No GPU and little memory */
+@main def qwen4Blurred(counts: String, k: Int, out: String): Unit =
+  val asked = okay.effects.json.Json.fromText(Files.readString(Paths.get(counts))).list
+    .map(_.list.map(_.long).toArray).toVector
+  val exact = asked.zipWithIndex.map((c, l) => l -> Picks.most(c, k).toSet).toMap
+  println(f"the $k asked most take ${exact.map((l, es) => Picks.share(asked(l), es.toVector)).sum / exact.size}%.3f")
+  Requant.blurred(Models.snapshot(Qwen4Held.name).get, Paths.get(out), exact)
+  println(s"written: $out")

@@ -104,3 +104,60 @@ object PlanesFile:
       in.close()
       out.close()
     Files.move(tmp, dst, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+
+  /** A WIDTH TRIED WITHOUT ITS SAVING: of `src` the experts of the modules `exact` names, still at 4 bits, but
+   * every expert not in its module's set with the two low bits of its codes cleared and its bias moved to their
+   * middle: the numbers the 2-bit file gives, in the format of the exact ones beside them. So "these exact, those
+   * coarse" is measured with one set of weights in memory, at the model's own speed; `dst` holds those tensors only */
+  def blur(src: Path, dst: Path, exact: Map[String, Set[Int]]): Unit =
+    val h = SafeTensors.header(src)
+    def range(t: Json): (Long, Long) =
+      val Vector(from, to) = t("data_offsets").list.map(_.long): @unchecked
+      (from, to)
+    val byName = h.tensors.toMap
+    val ours = h.tensors.filter((n, _) => exact.contains(n.take(n.lastIndexOf('.')))).sortBy((_, t) => range(t)._1)
+    var at = 0L
+    val placed = ours.map { (name, t) =>
+      val want = if name.endsWith(".weight") then "U32" else "BF16"
+      require(t("dtype").string == want, s"$name: $want is wanted")
+      val (from, to) = range(t)
+      val e = name -> Json.obj("dtype" -> t("dtype"), "shape" -> t("shape"),
+        "data_offsets" -> Json.Arr(Vector(Json.num(at.toDouble), Json.num((at + to - from).toDouble))))
+      at += to - from
+      e
+    }
+    val text = Json.Obj(placed.toVector).render.getBytes(UTF_8)
+    val pad = ((-(8 + text.length)) % 64 + 64) % 64
+    val tmp = dst.resolveSibling(dst.getFileName.toString + ".part")
+    val in = FileChannel.open(src, StandardOpenOption.READ)
+    val out = FileChannel.open(tmp, StandardOpenOption.CREATE, StandardOpenOption.WRITE,
+      StandardOpenOption.TRUNCATE_EXISTING)
+    def put(b: ByteBuffer): Unit = while b.hasRemaining do out.write(b)
+    /** one expert's part of a tensor */
+    def part(t: Json, expert: Int): ByteBuffer =
+      val (from, to) = range(t)
+      val n = (to - from) / t("shape").list.head.long
+      val b = ByteBuffer.allocate(n.toInt).order(ByteOrder.LITTLE_ENDIAN)
+      while b.hasRemaining do
+        if in.read(b, h.base + from + expert * n + b.position()) < 0 then throw java.io.EOFException(src.toString)
+      b.flip()
+    try
+      put(ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putLong(text.length.toLong + pad).flip())
+      put(ByteBuffer.wrap(text ++ Array.fill(pad)(' '.toByte)))
+      for (name, t) <- ours do
+        val module = name.take(name.lastIndexOf('.'))
+        for e <- 0 until t("shape").list.head.int do
+          val b = part(t, e)
+          if !exact(module)(e) then
+            if name.endsWith(".weight") then
+              for i <- 0 until b.limit by 4 do b.putInt(i, b.getInt(i) & 0xcccccccc)
+            else if name.endsWith(".biases") then
+              val steps = part(byName(s"$module.scales"), e)
+              for i <- 0 until b.limit by 2 do
+                b.putShort(i, bf16(float(b.getShort(i)) + float(steps.getShort(i)) * 1.5f))
+          put(b)
+      out.force(true)
+    finally
+      in.close()
+      out.close()
+    Files.move(tmp, dst, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
