@@ -351,7 +351,6 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
           ready += last
           text += last
         else drafted()
-        if made == 0 then firstAt = System.nanoTime()
         return give(ready.dequeue())
       val current = y.nn
       // a guess likely only if the last two tokens given were seen before: then the chosen one read now (no step
@@ -389,7 +388,6 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
         if checking then
           text += token
           if resting > 0 then resting -= 1
-      if made == 0 then firstAt = System.nanoTime()
       give(ready.dequeue())
 
   /** A PORT'S TOKEN READ (and told to it): the port's choices or its forced tokens taken after it, then the next step
@@ -440,6 +438,8 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
 
   /** a token given: the end at a stop token or `maxTokens` */
   private def give(token: Int): Option[Int] =
+    // (a neighbour's round may have made the first one before this session was asked)
+    if made == 0 then firstAt = System.nanoTime()
     made += 1
     if made % 32 == 0 then measure()
     if stops(token) || made >= maxTokens then
@@ -655,7 +655,9 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
         if started then
           if pendingH != null then { carry.release(pendingH.nn); pendingH = null }
           if pendingT != null then { carry.release(pendingT.nn); pendingT = null }
-          if made + ready.length < maxTokens then
+          // begun, no token asked for yet: its first pick is pending already, all before it fed - as a plain one's
+          if y != null then ()
+          else if made + ready.length < maxTokens then
             y = step(Scope(carry)(ints(Array(last), 1, 1)))
             fedMore(Array(last))
           else due = true
