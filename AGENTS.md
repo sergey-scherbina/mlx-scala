@@ -155,3 +155,12 @@ on Native (`withEmbedResources`). Lines of code at most 120 characters.
 - The index follows the last JVM compile of THIS checkout (a worktree needs its own):
   `sbt llmJVM/Test/compile mlxJVM/Test/compile`.
   The MCP entry is each machine's own: `claude mcp add -s local symdex -- <symdex> serve --root <checkout> --lean`.
+- DECODE IN FEWER KERNELS (2027-01-01; a step was ~5000 small kernels, their building and encoding the CPU's time).
+  Each a live flag (okay-mlx `POST /admin/qwen4`): `fusedLow` (the hyper-connection's down+inject one product, its rest
+  one kernel, the branch back one), `fusedProj` (a linear layer's qkv/z/a/b, an attention's q/k/v/indexer, the shared
+  expert's gate/up: one product each, weights side by side where quantized alike), `fusedDelta` (`DecodeKernels.prep`
+  and `gated` around the delta rule, reading the joined output in place), `fusedMoeEnd` (`DecodeKernels.combine`).
+  `decodeStep ab` (8 layers, 8 runs alternated), main-thread CPU a token: base 3.32, proj 4.14, delta 2.79, moe 2.90,
+  all 2.56 ms; arrays 882 -> 656. Live, one gateway, 6 rounds of 200 tokens by turns, medians tok/s: base 77.5,
+  proj 81.6, delta 81.3, moe 73.2, all 85.1 (+10%); 3 MTP drafts instead of 2: 63 (worse). Each mode the same text
+  twice at temperature 0, but on vs off another text (bf16 near ties).
