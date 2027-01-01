@@ -6,7 +6,7 @@ import mlx.*
  * A QWEN4 DECODE STEP, MEASURED on the real weights without a second whole model: the first `layers` layers alone
  * (`Qwen4Load(layers = n)`: mapped from the same files as the gateway's, a fifth of the memory for 8). Tokens a second
  * alone (no drafts, no guesses: the plain step), arrays made a token (`Scope.made`: every op's result), then the
- * stages with a wait after each (`Qwen4.profile`). `decodeStep [layers] [tokens] [runs]`
+ * stages with a wait after each (`Qwen4.profile`). `decodeStep [layers] [tokens] [runs] [ab] [modes=base,proj,..]`
  */
 @main def decodeStep(args: String*): Unit =
   val layers = args.lift(0).flatMap(_.toIntOption).getOrElse(8)
@@ -41,44 +41,56 @@ import mlx.*
     val s = Session(model, prompt, n, _ => false)
     val out = Iterator.continually(s.next()).takeWhile(_.isDefined).flatten.toSeq
     s.close(); out
-  // THE SWITCH (`ab`): Qwen4.fusedLow off and on, the same greedy tokens, then runs alternated
+  // THE SWITCHES (`ab`): each of the decode's fusions alone over the ones live before (`base`: the hyper-connection
+  // in five kernels), then all; the logits of each against base's, the same greedy tokens, then runs alternated
   val ab = args.contains("ab")
-  val modes = if ab then Seq(false, true) else Seq(Qwen4.fusedLow)
-  // `end`: the switch is Qwen4.endAhead instead (fusedLow on in both)
-  val end = args.contains("end")
-  def set(m: Boolean): Unit = if end then Qwen4.endAhead = m else Qwen4.fusedLow = m
-  // the logits after the prompt and after each of 16 tokens fed one by one, in a mode: [17, V] as floats
-  def logits(m: Boolean, hyper: Boolean = true): Array[Float] =
-    Qwen4.fusedLow = m
-    Qwen4.fusedHyper = hyper
+  val only = args.find(_.startsWith("modes=")).map(_.drop(6).split(',').toSeq)
+  val modes = only.getOrElse(if ab then Seq("base", "proj", "delta", "moe", "all") else Seq("all"))
+  def set(m: String): Unit =
+    Qwen4.fusedHyper = m != "ops"; Qwen4.fusedLow = m != "ops"
+    Qwen4.fusedProj = Set("proj", "delta", "all")(m)
+    Qwen4.fusedDelta = Set("delta", "all")(m)
+    Qwen4.fusedMoeEnd = Set("moe", "all")(m)
+  // the logits after the prompt, after each of 16 tokens fed one by one and of 4 threes (a pass checking drafts)
+  def logits(m: String): Array[Float] =
+    set(m)
     given Scope = new Scope
     val st = model.newState()
     val rows = Seq(model.logits(Mlx.ints(prompt, 1, prompt.length), st)) ++
-      prompt.take(16).map(t => model.logits(Mlx.ints(Array(t), 1, 1), st))
+      prompt.take(16).map(t => model.logits(Mlx.ints(Array(t), 1, 1), st)) ++
+      prompt.slice(16, 28).grouped(3).map(t => model.logits(Mlx.ints(t, 1, 3), st))
     val out = rows.flatMap(r => Mlx.astype(r, Dtype.Float32).toFloats).toArray
     st.close(); out
   def apart(name: String, a: Array[Float], b: Array[Float]): Unit =
     val rms = math.sqrt(a.indices.map(i => math.pow(a(i) - b(i), 2)).sum / a.length)
     val scale = math.sqrt(a.map(x => x.toDouble * x).sum / a.length)
     val worst = a.indices.map(i => math.abs(a(i) - b(i))).max
-    println(f"logits $name, 17 steps: rms diff $rms%.4f of $scale%.3f (${100 * rms / scale}%.2f%%), worst $worst%.3f")
+    println(f"logits $name: rms diff $rms%.4f of $scale%.3f (${100 * rms / scale}%.2f%%), worst $worst%.3f")
   if ab then
-    val plain = logits(false, hyper = false)
-    val before = logits(false)
-    apart("ops vs the kernels before", plain, before)
-    apart("the kernels before vs now", before, logits(true))
-    apart("ops vs now", plain, logits(true))
-    Qwen4.fusedHyper = true
-    val texts = modes.map { m => Qwen4.fusedLow = m; text(60) }
-    val same = texts(0).zip(texts(1)).takeWhile(_ == _).length
-    println(s"greedy, 60 tokens: the same for $same; off: ${chat.tokenizer.decode(texts(0)).take(160)}")
-    println(s"  on: ${chat.tokenizer.decode(texts(1)).take(160)}")
+    val plain = logits("ops")
+    val base = logits("base")
+    apart("ops vs base", plain, base)
+    for m <- modes.filter(_ != "base") do
+      val l = logits(m)
+      apart(s"base vs $m", base, l)
+      apart(s"ops vs $m", plain, l)
+    val texts = modes.map { m => set(m); text(60) }
+    println(s"greedy, 60 tokens, ${modes.head}: ${chat.tokenizer.decode(texts(0)).take(160)}")
+    for (m, t) <- modes.zip(texts).tail do
+      println(s"  $m the same for ${texts(0).zip(t).takeWhile(_ == _).length}")
   run(20): Unit // warm
+  val got = scala.collection.mutable.LinkedHashMap.empty[String, Vector[(Double, Double, Double)]]
   for r <- 1 to runs; m <- modes do
     set(m)
     val (tps, ops) = run(tokens)
-    println(f"run $r ${if m then "on " else "off"}: $tps%.1f tok/s (${1000 / tps}%.2f ms a token, CPU $cpuMs%.2f ms), " +
-      f"$ops%.0f arrays a token")
+    got(m) = got.getOrElse(m, Vector.empty) :+ (tps, cpuMs, ops)
+    println(f"run $r $m%-5s: $tps%.1f tok/s (${1000 / tps}%.2f ms a token, CPU $cpuMs%.2f ms), $ops%.0f arrays a token")
+  def median(v: Seq[Double]) = v.sorted.apply(v.length / 2)
+  println("medians (best) of tok/s and main-thread CPU ms a token, arrays a token:")
+  for (m, v) <- got do
+    val (tps, cpu) = (v.map(_._1), v.map(_._2))
+    println(f"  $m%-5s ${median(tps)}%.1f (${tps.max}%.1f)  ${median(cpu)}%.2f (${cpu.min}%.2f)  ${v.head._3}%.0f")
+  set(modes.last)
   // A STEP'S THREE PARTS, by hand (greedy, one token a step, waited for): the graph built (lazy: our code and MLX's
   // nodes), its kernels encoded and started (evalAsync returns), the wait for the GPU and the token back
   locally {

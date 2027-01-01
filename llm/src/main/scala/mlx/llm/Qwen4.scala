@@ -252,6 +252,15 @@ object Qwen4:
   @volatile var fusedLow = !sys.env.get("MLX_SCALA_LOW").contains("0")
   /** a decode pass's end started, not waited for (MLX_SCALA_END_AHEAD=1; off: no gain seen yet, a shared GPU) */
   @volatile var endAhead = sys.env.get("MLX_SCALA_END_AHEAD").contains("1")
+  /** projections of one input as one product (their weights side by side, a copy): a linear layer's four, an
+   * attention's four, the shared expert's three (MLX_SCALA_PROJ=0: each its own) */
+  @volatile var fusedProj = !sys.env.get("MLX_SCALA_PROJ").contains("0")
+  /** with `fusedProj`, a linear layer's step of at most 16 positions in four kernels (`DecodeKernels.prep`, the delta
+   * rule, `gated`, the output), not ~35 (MLX_SCALA_DELTA=0: MLX's operations) */
+  @volatile var fusedDelta = !sys.env.get("MLX_SCALA_DELTA").contains("0")
+  /** the mixture's end (weights normalised, summed, the shared expert gated in) one kernel
+   * (MLX_SCALA_MOE_END=0: MLX's operations) */
+  @volatile var fusedMoeEnd = !sys.env.get("MLX_SCALA_MOE_END").contains("0")
   /** queries per gathered group */
   val gatherGroup = 128
   /** the picks of each layer's experts counted over every pass (prefill and decode), `[layer][expert]` — for choosing
@@ -587,14 +596,33 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
   private def lin(prefix: String): QLinear =
     val (gs, b) = quantized.getOrElse(prefix, (groupSize, bits))
     QLinear(w(s"$prefix.weight"), w(s"$prefix.scales"), w(s"$prefix.biases"), gs, b)
-  /** two projections of one input as one (outputs side by side), when quantized alike; in the model's scope */
-  private def sideBySide(a: String, b: String): QLinear | Null =
-    val qa = quantized.getOrElse(a, (groupSize, bits))
-    if qa != quantized.getOrElse(b, (groupSize, bits)) then null
+  /** projections of one input as one (outputs side by side), when quantized alike; in the model's scope */
+  private def sideBySide(names: String*): QLinear | Null =
+    val qa = quantized.getOrElse(names.head, (groupSize, bits))
+    if names.exists(n => quantized.getOrElse(n, (groupSize, bits)) != qa) then null
     else
       // made in the model's own scope (a scope of their own would free them when it closes)
-      def cat(s: String) = concatenate(Seq(w(s"$a.$s"), w(s"$b.$s")), 0)(using own).eval()
+      def cat(s: String) = concatenate(names.map(n => w(s"$n.$s")), 0)(using own).eval()
       QLinear(cat("weight"), cat("scales"), cat("biases"), qa._1, qa._2)
+
+  /** A JOINED PROJECTION (`Qwen4.fusedProj`): several of one input as one product, its output cut back into theirs */
+  private final class Joined(names: Seq[String]):
+    private val parts = names.map(lin)
+    private lazy val one: QLinear | Null = sideBySide(names*)
+    private val ends = parts.map(_.outDim).scanLeft(0)(_ + _)
+    /** each projection of x [1, n, H], joined when on and not differentiated */
+    def apply(x: Arr)(using Scope): Seq[Arr] = run(x)._1
+    /** the projections and, when joined, their one output [1, n, W] (each at its `offset`) */
+    def run(x: Arr)(using Scope): (Seq[Arr], Arr | Null) =
+      if Qwen4.fusedProj && !differentiable && one != null then
+        val y = one.nn(x)
+        val n = x.dim(1)
+        ((0 until parts.length).map(i => slice(y, Seq(0, 0, ends(i)), Seq(1, n, ends(i + 1)))), y)
+      else (parts.map(_(x)), null)
+    /** the joined output alone, when joined */
+    def whole(x: Arr)(using Scope): Arr | Null =
+      if Qwen4.fusedProj && !differentiable && one != null then one.nn(x) else null
+    def offset(i: Int): Int = ends(i)
 
   private val embed = lin(s"${P}embed_tokens")
   private val lmHead = lin("language_model.lm_head")
@@ -676,6 +704,7 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
     lazy val aLog: Arr = w(s"$p.linear_attn.A_log")
     lazy val dtBias: Arr = w(s"$p.linear_attn.dt_bias")
     lazy val gNorm: Arr = w(s"$p.linear_attn.norm.weight")
+    lazy val linIn = Joined(Seq("qkv", "z", "a", "b").map(s => s"$p.linear_attn.in_proj_$s"))
     // full attention
     lazy val q: QLinear = lin(s"$p.self_attn.q_proj")
     lazy val k: QLinear = lin(s"$p.self_attn.k_proj")
@@ -686,12 +715,15 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
     lazy val indexKNorm: Arr = centred(s"$p.self_attn.indexer.k_layernorm.weight")
     lazy val qNorm: Arr = centred(s"$p.self_attn.q_norm.weight")
     lazy val kNorm: Arr = centred(s"$p.self_attn.k_norm.weight")
+    lazy val attnIn = Joined(Seq("q_proj", "k_proj", "v_proj", "indexer.index_qk_proj").map(s => s"$p.self_attn.$s"))
     // the mixture of experts
     val router: Arr = w(s"$p.mlp.gate.weight")
     val sharedGate: QLinear = lin(s"$p.mlp.shared_expert.gate_proj")
     val sharedUp: QLinear = lin(s"$p.mlp.shared_expert.up_proj")
     val sharedDown: QLinear = lin(s"$p.mlp.shared_expert.down_proj")
     val sharedRouter: QLinear = lin(s"$p.mlp.shared_expert_gate")
+    // the shared expert's gate and up (its router's quantization is another's: groups of 64, not 128)
+    lazy val sharedIn = Joined(Seq(s"$p.mlp.shared_expert.gate_proj", s"$p.mlp.shared_expert.up_proj"))
     private type Q = (Arr, Arr, Arr, Int, Int)
     private def q(n: String): Q =
       val pre = s"$p.mlp.switch_mlp.$n"
@@ -831,7 +863,6 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
       val c = Qwen4.routingCounts.nn(math.min(l.i, layers - 1))
       inds.toInts.foreach(e => c(e) += 1)
     val s0 = takeAlong(gates, inds, -1)
-    val scores = divide(s0, sum(s0, -1, keepdims = true))
     type Q = (Arr, Arr, Arr, Int, Int)
     def glu(v: Arr, idx: Arr, sorted: Boolean, on: (Q, Q, Q) = squeezed.getOrElse(l.i, l.experts)) =
       def at(t: Q, u: Arr) = gatherQmm(u, t._1, t._2, t._3, idx, transpose = true, t._4, t._5, sorted)
@@ -873,19 +904,26 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
         val rows = take(reshape(xe, n, 1, x.dim(-1)), floorDivide(order, astype(int(k), order.dtype)), 0)
         val sortedY = mapped(rows, take(flat, order, 0), sorted = true)
         squeeze(reshape(take(sortedY, inverse, 0), 1, n, k, 1, sortedY.dim(-1)), -2)
-    val mixed = sum(multiply(y, expandDims(astype(scores, y.dtype), -1)), -2)
-    val shared = l.sharedDown(swiglu(l.sharedGate(x), l.sharedUp(x)))
-    add(mixed, multiply(sigmoid(l.sharedRouter(x)), shared))
+    val Seq(sg, su) = l.sharedIn(x): @unchecked
+    val sr = l.sharedRouter(x)
+    val shared = l.sharedDown(swiglu(sg, su))
+    if Qwen4.fusedMoeEnd && !differentiable && n <= 16 then DecodeKernels.combine(y, s0, sr, 0, shared)
+    else
+      val scores = divide(s0, sum(s0, -1, keepdims = true))
+      val mixed = sum(multiply(y, expandDims(astype(scores, y.dtype), -1)), -2)
+      add(mixed, multiply(sigmoid(sr), shared))
 
   /** a linear layer on x [1, n, H], its state moved on: Gated DeltaNet as Qwen3.5's, its output gate a sigmoid and
    * its norm weight plain */
   private def linearAttention(l: Layer, x: Arr, st: LinearState)(using Scope): Arr =
     val n = x.dim(1)
     val dt = x.dtype
-    val qkv = l.qkv(x)
-    val z = reshape(l.z(x), 1, n, linearValueHeads, linearValueDim)
-    val beta = sigmoid(l.b(x))
-    val g = computeG(l.aLog, l.a(x), l.dtBias)
+    val whole = if Qwen4.fusedDelta && n <= 16 && !differentiable then l.linIn.whole(x) else null
+    if whole != null then return linearFused(l, whole.nn, st)
+    val Seq(qkv, zr, ar, br) = l.linIn(x): @unchecked
+    val z = reshape(zr, 1, n, linearValueHeads, linearValueDim)
+    val beta = sigmoid(br)
+    val g = computeG(l.aLog, ar, l.dtBias)
     val past = if st.conv == null then zeros(Seq(1, convKernel - 1, convDim), dt) else st.conv.nn
     val input = concatenate(Seq(past, qkv), 1)
     val keep = contiguous(slice(input, Seq(0, n, 0), Seq(1, n + convKernel - 1, convDim)))
@@ -897,6 +935,29 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
     val q = multiply(l2(part(0, keyDim, linearKeyHeads, linearKeyDim)), invOne)
     val k = l2(part(keyDim, 2 * keyDim, linearKeyHeads, linearKeyDim))
     val v = part(2 * keyDim, convDim, linearValueHeads, linearValueDim)
+    val y = deltaRule(q, k, v, g, beta, st, keep, input, n, dt)
+    // the gated norm, in float32: norm(y) · sigmoid(z)
+    val gated = astype(multiply(astype(rmsNorm(y, l.gNorm, eps), Dtype.Float32), sigmoid(astype(z, Dtype.Float32))), dt)
+    l.out(reshape(gated, 1, n, valueDim))
+
+  private val zeroWindows = scala.collection.mutable.HashMap.empty[Dtype, Arr]
+  /** A LINEAR LAYER'S STEP IN FOUR KERNELS (`Qwen4.fusedDelta`): the joined projection r [1, n, W], the delta rule's
+   * inputs in one (`DecodeKernels.prep`), the delta rule, its gated norm in one, and the output projection */
+  private def linearFused(l: Layer, r: Arr, st: LinearState)(using Scope): Arr =
+    val n = r.dim(1)
+    val dt = r.dtype
+    val past = if st.conv != null then st.conv.nn else zeroWindows.getOrElseUpdate(dt, {
+      given Scope = own
+      zeros(Seq(1, convKernel - 1, convDim), dt).eval()
+    })
+    val Vector(q, k, v, g, beta, keep, input) = DecodeKernels.prep(r, past, l.conv, l.aLog, l.dtBias, inv,
+      linearKeyHeads, linearKeyDim, linearValueHeads, linearValueDim, l.linIn.offset(2)): @unchecked
+    val y = deltaRule(q, k, v, g, beta, st, keep, input, n, dt)
+    l.out(DecodeKernels.gated(y, l.gNorm, r, l.linIn.offset(1), eps))
+
+  /** the delta rule over n positions from the layer's state, the state and the convolution's window moved on */
+  private def deltaRule(q: Arr, k: Arr, v: Arr, g: Arr, beta: Arr, st: LinearState, keep: Arr, input: Arr, n: Int,
+      dt: Dtype)(using Scope): Arr =
     val state = if st.state == null then zeros(Seq(1, linearValueHeads, linearValueDim, linearKeyDim), Dtype.Float32)
       else st.state.nn
     require(linearKeyDim == 128 && linearValueDim % 8 == 0, "the packed delta-rule kernel: Dk 128")
@@ -920,9 +981,7 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
         st.keep(keep, outs(1))
         if steps then st.record(outs(2), input, convKernel)
         outs(0)
-    // the gated norm, in float32: norm(y) · sigmoid(z)
-    val gated = astype(multiply(astype(rmsNorm(y, l.gNorm, eps), Dtype.Float32), sigmoid(astype(z, Dtype.Float32))), dt)
-    l.out(reshape(gated, 1, n, valueDim))
+    y
 
   // A BATCHED DECODE STEP of a linear layer: the projections in one pass over the B rows, the convolution and the
   // delta rule a row at a time from its own state, then the gated norm and the output projection over the B rows
@@ -930,10 +989,10 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
     val b = sts.length
     val n = 1
     val dt = x.dtype
-    val qkv = l.qkv(x)
-    val z = reshape(l.z(x), 1, b, linearValueHeads, linearValueDim)
-    val beta = sigmoid(l.b(x))
-    val g = computeG(l.aLog, l.a(x), l.dtBias)
+    val Seq(qkv, zr, ar, br) = l.linIn(x): @unchecked
+    val z = reshape(zr, 1, b, linearValueHeads, linearValueDim)
+    val beta = sigmoid(br)
+    val g = computeG(l.aLog, ar, l.dtBias)
     require(linearKeyDim == 128 && linearValueDim % 8 == 0, "the packed delta-rule kernel: Dk 128")
     val stateShape = Seq(1, linearValueHeads, linearValueDim, linearKeyDim)
     val invOne = scales(dt)._2
@@ -1133,16 +1192,17 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
     val offset = cache.offset
     val len = offset + n
     // the indexer's raw key of every position, kept always: a long context's blocks are made from them
-    val rawNew = reshape(slice(reshape(l.indexQk(x), 1, n, indexerHeads + indexerKvHeads, indexerHeadDim),
+    val Seq(qr, kr, vr, ir) = l.attnIn(x): @unchecked
+    val rawNew = reshape(slice(reshape(ir, 1, n, indexerHeads + indexerKvHeads, indexerHeadDim),
       Seq(0, 0, indexerHeads, 0), Seq(1, n, indexerHeads + indexerKvHeads, indexerHeadDim)), 1, n, indexerHeadDim)
     stage("idx raw")(idx.add(rawNew))
-    val qg = reshape(l.q(x), 1, n, heads, 2 * headDim)
+    val qg = reshape(qr, 1, n, heads, 2 * headDim)
     val q = slice(qg, Seq(0, 0, 0, 0), Seq(1, n, heads, headDim))
     val gate = reshape(slice(qg, Seq(0, 0, 0, headDim), Seq(1, n, heads, 2 * headDim)), 1, n, heads * headDim)
     val pl = if idx == null then null else idx.places
     val qs = roped(transpose(headNorm(q, l.qNorm), 0, 2, 1, 3), offset, pl)
-    val ks = roped(transpose(headNorm(reshape(l.k(x), 1, n, kvHeads, headDim), l.kNorm), 0, 2, 1, 3), offset, pl)
-    val vs = transpose(reshape(l.v(x), 1, n, kvHeads, headDim), 0, 2, 1, 3)
+    val ks = roped(transpose(headNorm(reshape(kr, 1, n, kvHeads, headDim), l.kNorm), 0, 2, 1, 3), offset, pl)
+    val vs = transpose(reshape(vr, 1, n, kvHeads, headDim), 0, 2, 1, 3)
     cache.add(ks, vs)
     val scale = (1.0 / math.sqrt(headDim)).toFloat
     val a =
@@ -1170,10 +1230,9 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
   private def attentionRows(l: Layer, x: Arr, cs: Seq[LongKv], idxs: Seq[IndexState])(using Scope): Arr =
     val b = cs.length
     val n = 1
-    val rawAll = reshape(l.indexQk(x), 1, b, indexerHeads + indexerKvHeads, indexerHeadDim)
-    val qgAll = reshape(l.q(x), 1, b, heads, 2 * headDim)
-    val kAll = l.k(x)
-    val vAll = l.v(x)
+    val Seq(qAll, kAll, vAll, iAll) = l.attnIn(x): @unchecked
+    val rawAll = reshape(iAll, 1, b, indexerHeads + indexerKvHeads, indexerHeadDim)
+    val qgAll = reshape(qAll, 1, b, heads, 2 * headDim)
     val scale = (1.0 / math.sqrt(headDim)).toFloat
     val outs = (0 until b).map { r =>
       val cache = cs(r)
