@@ -18,7 +18,7 @@ class DecodeKernelsSuite extends munit.FunSuite:
     g.indices.foreach(i =>
       assert(math.abs(g(i) - w(i)) <= math.abs(w(i)) / 128 + top / 100 + 1e-6, s"$name $i: ${g(i)} ${w(i)}"))
 
-  for n <- Seq(1, 3, 9) do
+  for n <- Seq(1, 3, 9, 130) do
     test(s"the delta rule's inputs and the gated norm of $n tokens are MLX's operations'"):
       given s: Scope = new Scope
       val rnd = new java.util.Random(n)
@@ -58,7 +58,7 @@ class DecodeKernelsSuite extends munit.FunSuite:
       near(DecodeKernels.gated(y, gw, r, zOff, 1e-6f), want, "gated")
       s.close()
 
-  for n <- Seq(1, 3) do
+  for n <- Seq(1, 3, 130) do
     test(s"the mixture's end of $n tokens is MLX's operations'"):
       given s: Scope = new Scope
       val rnd = new java.util.Random(11 + n)

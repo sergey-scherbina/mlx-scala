@@ -10,7 +10,7 @@ import mlx.Mlx.*
  * kernels read their parts from it in place, no slice copied. */
 object DecodeKernels:
   private val prepKernel = Kernel("okm_delta_prep",
-    Seq("r", "past", "w", "alog", "dtb", "consts"), Seq("q", "k", "v", "g", "beta", "keep", "input"), """
+    Seq("r", "past", "w", "alog", "dtb", "consts", "len"), Seq("q", "k", "v", "g", "beta", "keep", "input"), """
     uint c = thread_position_in_grid.x;
     uint t = thread_position_in_grid.y;
     float s = 0;
@@ -49,7 +49,7 @@ object DecodeKernels:
     if (c < C) {
       if (t == 0) {
         for (int j = 0; j < K - 1; ++j) {
-          int row = N + j;
+          int row = len[0] + j;
           keep[j * C + c] = row < K - 1 ? static_cast<T>(past[row * C + c])
                                         : static_cast<T>(r[(row - (K - 1)) * W + c]);
           input[j * C + c] = static_cast<T>(past[j * C + c]);
@@ -63,16 +63,17 @@ object DecodeKernels:
    * after a): the convolution over `past` [1, K-1, c] and qkv with `w` [c, K, 1], silu, the query's and key's L2
    * norms (per head of `kd / hk`; the query scaled by `scale`), g = exp(-exp(A_log)·softplus(a + dt_bias)) and
    * beta = sigmoid(b). Returns q, k [1, n, hk, dk], v [1, n, hv, dv], g, beta [1, n, hv], the window after [1, K-1, c]
-   * and the whole input [1, K-1+n, c] (a pass recorded) — about twenty of MLX's operations in one */
+   * and the whole input [1, K-1+n, c] (a pass recorded) — about twenty of MLX's operations in one.
+   * n is an input, not a constant of the source: each new length of a prompt would compile the kernel again */
   def prep(r: Arr, past: Arr, w: Arr, aLog: Arr, dtBias: Arr, scale: Float, hk: Int, dk: Int, hv: Int, dv: Int,
       aOff: Int)(using Scope): Vector[Arr] =
     val n = r.dim(1); val wd = r.dim(2); val kd = hk * dk; val c = 2 * kd + hv * dv; val k = w.dim(1)
     require(dk == 128 && c % 128 == 0 && hv <= 128, "the prep kernel: heads of 128")
     val dt = r.dtype
-    prepKernel(Seq(r, past, w, aLog, dtBias, HyperKernels.constant(scale)),
+    prepKernel(Seq(r, past, w, aLog, dtBias, HyperKernels.constant(scale), ints(Array(n), 1)),
       Seq(Seq(1, n, hk, dk), Seq(1, n, hk, dk), Seq(1, n, hv, dv), Seq(1, n, hv), Seq(1, n, hv), Seq(1, k - 1, c),
         Seq(1, k - 1 + n, c)), Seq.fill(7)(dt), (c + 128, n, 1), (128, 1, 1),
-      Seq("T" -> dt, "C" -> c, "W" -> wd, "K" -> k, "N" -> n, "D" -> 128, "KD" -> kd, "HV" -> hv, "AOFF" -> aOff))
+      Seq("T" -> dt, "C" -> c, "W" -> wd, "K" -> k, "D" -> 128, "KD" -> kd, "HV" -> hv, "AOFF" -> aOff))
 
   private val gatedKernel = Kernel("okm_delta_gated", Seq("y", "wt", "r", "consts"), Seq("out"), """
     uint i = thread_position_in_grid.x;
