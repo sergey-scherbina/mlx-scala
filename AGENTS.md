@@ -164,3 +164,8 @@ on Native (`withEmbedResources`). Lines of code at most 120 characters.
   all 2.56 ms; arrays 882 -> 656. Live, one gateway, 6 rounds of 200 tokens by turns, medians tok/s: base 77.5,
   proj 81.6, delta 81.3, moe 73.2, all 85.1 (+10%); 3 MTP drafts instead of 2: 63 (worse). Each mode the same text
   twice at temperature 0, but on vs off another text (bf16 near ties).
+  Then (2027-01-01 evening): no `contiguous` of our own before a kernel (MLX makes inputs row-contiguous) and scalars
+  made once: arrays a token 656 -> 513 on 8 layers. `fusedBackNorm` (the branch back and the next norm one kernel, bit
+  for bit) and `fusedRoute` (a step's picks one kernel; other experts only at a tie of the rounded gates). The 8-layer
+  bench gave the picks 81.6 -> 118 tok/s, but live, 5 rounds by turns in one gateway, medians: one answer 83.0 -> 84.2,
+  four at once 129.4 -> 128.3 tok/s total: noise. A bench beside a busy GPU misleads; only the live A/B counts.
