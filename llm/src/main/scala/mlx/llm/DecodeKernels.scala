@@ -92,7 +92,8 @@ object DecodeKernels:
    * `zOff`: [1, n, hv·dv] — seven operations in one */
   def gated(y: Arr, w: Arr, r: Arr, zOff: Int, eps: Float)(using Scope): Arr =
     val n = y.dim(1); val hv = y.dim(2); val dv = y.dim(3)
-    gatedKernel(Seq(y, w, r, HyperKernels.constant(eps)), Seq(Seq(1, n, hv * dv)), Seq(y.dtype), (hv * dv, n, 1), (dv, 1, 1),
+    gatedKernel(Seq(y, w, r, HyperKernels.constant(eps)), Seq(Seq(1, n, hv * dv)), Seq(y.dtype), (hv * dv, n, 1),
+      (dv, 1, 1),
       Seq("T" -> y.dtype, "VD" -> hv * dv, "DV" -> dv, "W" -> r.dim(2), "ZOFF" -> zOff)).head
 
   private val combineKernel = Kernel("okm_moe_combine", Seq("y", "s0", "r", "shared"), Seq("out"), """
