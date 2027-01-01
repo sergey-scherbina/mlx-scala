@@ -45,3 +45,31 @@ object HyperKernels:
     val n = x.dim(1); val d = x.dim(3)
     mixKernel(Seq(contiguous(gate), contiguous(x)), Seq(Seq(1, n, d)), Seq(x.dtype), (d, n, 1), (256, 1, 1),
       Seq("T" -> x.dtype, "D" -> d, "HC" -> hc)).head
+
+  private val lowKernel = Kernel("okm_hyper_low", Seq("r"), Seq("act", "gate"), """
+    uint i = thread_position_in_grid.x;
+    uint row = thread_position_in_grid.y;
+    float v = static_cast<float>(r[row * (L + HC) + i]) / HC;
+    if (i < L) act[row * L + i] = static_cast<T>(v / (1.0f + exp(-v)));
+    else gate[row * HC + (i - L)] = static_cast<T>(2.0f / (1.0f + exp(-v)));
+  """)
+  /** the low-rank projection and the injection in one product's output r [1, n, l + hc]: silu(r / hc) of its first l
+   * [1, n, l], 2·sigmoid(r / hc) of its last hc [1, n, hc] — five of MLX's operations (and two scalars) in one */
+  def low(r: Arr, l: Int, hc: Int)(using Scope): (Arr, Arr) =
+    val n = r.dim(1)
+    val out = lowKernel(Seq(contiguous(r)), Seq(Seq(1, n, l), Seq(1, n, hc)), Seq(r.dtype, r.dtype), (l + hc, n, 1),
+      (math.min(256, l + hc), 1, 1), Seq("T" -> r.dtype, "L" -> l, "HC" -> hc))
+    (out(0), out(1))
+
+  private val backKernel = Kernel("okm_hyper_back", Seq("x", "branch", "gate"), Seq("out"), """
+    uint i = thread_position_in_grid.x;
+    uint row = thread_position_in_grid.y;
+    float g = static_cast<float>(gate[row * HC + i / D]);
+    float b = static_cast<float>(branch[row * D + i % D]);
+    out[row * HC * D + i] = static_cast<T>(static_cast<float>(x[row * HC * D + i]) + b * g);
+  """)
+  /** the streams x [1, n, hc·d] plus the branch [1, n, d] weighted per stream by gate [1, n, hc] */
+  def back(x: Arr, branch: Arr, gate: Arr, hc: Int)(using Scope): Arr =
+    val n = x.dim(1); val d = branch.dim(2)
+    backKernel(Seq(contiguous(x), contiguous(branch), contiguous(gate)), Seq(Seq(1, n, hc * d)), Seq(x.dtype),
+      (hc * d, n, 1), (256, 1, 1), Seq("T" -> x.dtype, "D" -> d, "HC" -> hc)).head

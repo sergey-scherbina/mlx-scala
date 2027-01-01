@@ -236,12 +236,20 @@ object Qwen4:
   @volatile var rowsAhead = !sys.env.get("MLX_SCALA_ROWS_AHEAD").contains("0")
   /** the hyper-connections' norm and mix as one kernel each (`HyperKernels`); MLX_SCALA_HYPER=0: MLX's operations */
   @volatile var fusedHyper = !sys.env.get("MLX_SCALA_HYPER").contains("0")
+  /** A HYPER-CONNECTION IN FIVE KERNELS (with `fusedHyper`): the low-rank projection and the injection one product
+   * (their weights side by side, where quantized alike), its elementwise rest one kernel, the branch back one —
+   * a decode step is ~5000 small kernels, their encoding the CPU's time (MLX_SCALA_LOW=0: as before) */
+  @volatile var fusedLow = !sys.env.get("MLX_SCALA_LOW").contains("0")
+  /** a decode pass's end started, not waited for (MLX_SCALA_END_AHEAD=1; off: no gain seen yet, a shared GPU) */
+  @volatile var endAhead = sys.env.get("MLX_SCALA_END_AHEAD").contains("1")
   /** queries per gathered group */
   val gatherGroup = 128
   /** the picks of each layer's experts counted over every pass (prefill and decode), `[layer][expert]` — for choosing
    * experts to prune; null: not counting (a counting pass waits for the picks on the host) */
   @volatile var routingCounts: Array[Array[Long]] | Null = null
   val spent = scala.collection.mutable.LinkedHashMap.empty[String, Long]
+  /** the arrays each stage made (`Scope.made`), beside its time */
+  val made = scala.collection.mutable.LinkedHashMap.empty[String, Long]
   /** whether a checkpoint is Qwen4's: its model_type */
   def is(dir: Path): Boolean =
     val f = dir.resolve("config.json")
@@ -526,6 +534,14 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
   private def lin(prefix: String): QLinear =
     val (gs, b) = quantized.getOrElse(prefix, (groupSize, bits))
     QLinear(w(s"$prefix.weight"), w(s"$prefix.scales"), w(s"$prefix.biases"), gs, b)
+  /** two projections of one input as one (outputs side by side), when quantized alike; in the model's scope */
+  private def sideBySide(a: String, b: String): QLinear | Null =
+    val qa = quantized.getOrElse(a, (groupSize, bits))
+    if qa != quantized.getOrElse(b, (groupSize, bits)) then null
+    else
+      // made in the model's own scope (a scope of their own would free them when it closes)
+      def cat(s: String) = concatenate(Seq(w(s"$a.$s"), w(s"$b.$s")), 0)(using own).eval()
+      QLinear(cat("weight"), cat("scales"), cat("biases"), qa._1, qa._2)
 
   private val embed = lin(s"${P}embed_tokens")
   private val lmHead = lin("language_model.lm_head")
@@ -564,11 +580,19 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
     private val down = lin(s"$prefix.input_mix_weight_down")
     private val up = lin(s"$prefix.input_mix_weight_up")
     private val inject: QLinear | Null = if combine then lin(s"$prefix.block_inject_weight") else null
+    // the low-rank projection and the injection side by side (`Qwen4.fusedLow`)
+    private lazy val both: QLinear | Null =
+      if inject == null then null
+      else sideBySide(s"$prefix.input_mix_weight_down", s"$prefix.block_inject_weight")
+    private def lowrank: Int = down.outDim
     def apply(x: Arr)(using Scope): (Arr, Arr | Null) =
       val n = x.dim(1)
       val fused = Qwen4.fusedHyper && !differentiable
       val normed = if fused then HyperKernels.norm(x, norm, hcCount, eps) else groupNorm(x, norm)
       val flat = reshape(normed, 1, n, streamDim)
+      if fused && Qwen4.fusedLow && both != null then
+        val (act, gate) = HyperKernels.low(both.nn(flat), lowrank, hcCount)
+        return (HyperKernels.mix(up(act), normed, hcCount), gate)
       val four = astype(scalar(hcCount.toFloat), x.dtype)
       val mix = up(silu(divide(down(flat), four)))
       val mixed =
@@ -581,6 +605,7 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
 
   /** the branch's output [1, n, H] back into the streams [1, n, hc·H]: x + branch · gate, per stream */
   private def back(x: Arr, branch: Arr, gate: Arr)(using Scope): Arr =
+    if Qwen4.fusedHyper && Qwen4.fusedLow && !differentiable then return HyperKernels.back(x, branch, gate, hcCount)
     val n = x.dim(1)
     add(x, reshape(multiply(expandDims(branch, -2), expandDims(gate, -1)), 1, n, streamDim))
 
@@ -886,7 +911,9 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
     if !Qwen4.profile then f
     else
       val t = System.nanoTime()
+      val m0 = Scope.made
       val r = f
+      Qwen4.made(name) = Qwen4.made.getOrElse(name, 0L) + Scope.made - m0
       r match
         case a: Arr => a.eval()
         case (a: Arr, b) => a.eval(); b match { case g: Arr => g.eval(); case _ => () }
@@ -1411,7 +1438,9 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
       if keepAll then kept :+= x.eval()
       else
         if h != null then s.release(h.nn)
-        h = x.eval()
+        // a decode step's pass started, not waited for: the head and the pick are built while the GPU works
+        // (`Qwen4.endAhead`; a prompt's chunk is waited for, as before)
+        h = if Qwen4.endAhead && part.length <= 8 then x.evalAsync() else x.eval()
     if !keepAll then h.nn
     else if kept.size == 1 then kept.head
     else
@@ -1517,14 +1546,17 @@ object Qwen4Load:
       to - from
     }).sum
 
-  /** the weights of the trunk, mapped: the n-gram tables, the vision tower and the MTP head left unread */
-  def apply(dir: Path, mapped: Boolean = SafeTensors.mappedByDefault, expertSlots: Int = 0): Qwen4 =
+  /** the weights of the trunk, mapped: the n-gram tables, the vision tower and the MTP head left unread. `layers` > 0:
+   * only the first that many (a bench of a layer's cost on the real weights, a fifth of the memory for 8) */
+  def apply(dir: Path, mapped: Boolean = SafeTensors.mappedByDefault, expertSlots: Int = 0, layers: Int = 0): Qwen4 =
     Mlx.init()
     // MLX keeps freed buffers for reuse: after a long prompt 7 GB of them beside the 20 GB of weights made a step 5×
     // slower (the weights paged out). A small limit: prefill 380 tok/s, decode 34 tok/s at 12k tokens (SPRINT.md).
     // MLX_SCALA_CACHE_GB changes it; a limit the process set itself stays (`Mlx.defaultCacheLimit`)
     Mlx.defaultCacheLimit()
-    val config = Qwen4Config(Json.fromText(Files.readString(dir.resolve("config.json"))))
+    val whole = Qwen4Config(Json.fromText(Files.readString(dir.resolve("config.json"))))
+    val config = if layers <= 0 || layers >= whole.layers then whole
+      else whole.copy(layers = layers, layerTypes = whole.layerTypes.take(layers))
     val own = new Scope
     given Scope = own
     val want = (Qwen4Names.trunk(config) ++ Qwen4Names.mtp(config)).toSet

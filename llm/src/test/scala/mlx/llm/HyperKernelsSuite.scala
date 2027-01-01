@@ -37,3 +37,32 @@ class HyperKernelsSuite extends munit.FunSuite:
         (0 until hc).map(h => kept((t * hc + h) * d + i) / (1 + math.exp(-gs((t * hc + h) * d + i)))).sum / hc }
       near(astype(HyperKernels.mix(gate, got, hc), Dtype.Float32).toFloats, mean, "mix")
       s.close()
+
+  for n <- Seq(1, 5) do
+    test(s"the low-rank rest and the branch back of $n tokens are float32's, rounded once"):
+      given s: Scope = new Scope
+      val rnd = new java.util.Random(7 + n)
+      def noise(size: Float, shape: Int*) =
+        astype(floats(Array.fill(shape.product)(rnd.nextGaussian().toFloat * size), shape*), Dtype.BFloat16).eval()
+      val l = 256
+      val r = noise(6f, 1, n, l + hc)
+      val (act, gate) = HyperKernels.low(r, l, hc)
+      val rs = astype(r, Dtype.Float32).toFloats
+      val (as, gs) = (astype(act, Dtype.Float32).toFloats, astype(gate, Dtype.Float32).toFloats)
+      for row <- 0 until n; i <- 0 until l + hc do
+        val v = rs(row * (l + hc) + i) / hc
+        if i < l then
+          val want = v / (1 + math.exp(-v))
+          val got = as(row * l + i)
+          assert(math.abs(got - want) <= math.abs(want) / 128 + 1e-6, s"act $row $i: $got $want")
+        else
+          val want = 2 / (1 + math.exp(-v))
+          val got = gs(row * hc + i - l)
+          assert(math.abs(got - want) <= want / 128 + 1e-6, s"gate $row ${i - l}: $got $want")
+      val x = noise(10f, 1, n, hc * d); val branch = noise(3f, 1, n, d)
+      val back = astype(HyperKernels.back(x, branch, gate, hc), Dtype.Float32).toFloats
+      val (xs, bs) = (astype(x, Dtype.Float32).toFloats, astype(branch, Dtype.Float32).toFloats)
+      for row <- 0 until n; h <- 0 until hc; i <- 0 until d do
+        val want = xs((row * hc + h) * d + i) + bs(row * d + i).toDouble * gs(row * hc + h)
+        val got = back((row * hc + h) * d + i)
+        assert(math.abs(got - want) <= math.abs(want) / 128 + 1e-5, s"back $row $h $i: $got $want")

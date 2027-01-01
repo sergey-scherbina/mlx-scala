@@ -58,6 +58,7 @@ final class Scope:
     if i >= 0 then arrays.remove(i)
   private[mlx] def own(h: Long): Arr =
     if h == 0L then throw MlxError(Okm.error())
+    Scope.made += 1
     val a = Arr(h, this)
     arrays += a
     a
@@ -73,6 +74,9 @@ final class Scope:
     arrays.clear()
 
 object Scope:
+  /** how many arrays were made (every op's result is owned by a scope): a step's op count, read as a difference.
+   * Not atomic: exact on the one MLX thread */
+  var made: Long = 0L
   /** `f` in a new scope, closed after it — what `f` returns is moved out first, to `out` */
   def apply[A](out: Scope)(f: Scope ?=> A): A =
     val s = new Scope
