@@ -208,6 +208,25 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
     if cache == null || every <= 0 then Nil
     else Iterator.iterate((from / every + 1) * every)(_ + every).takeWhile(_ < prompt.length - 1).toSeq
 
+  /** A SHORT PROMPT'S SNAPSHOTS cost more than they save: each is a pass of its own (a prompt of 180 tokens took
+   * three: to the last message, to the last token, that token) and tens of MB. With `worth` > 0, a prompt under
+   * `Session.shortPrompt` tokens keeps a state only `worth` tokens or more past the last one kept - one of its marks
+   * in `heads` (a beginning many prompts share) always - and its rest is read in one pass. Set before the first step */
+  var worth: Int = 0
+  var heads: Set[Int] = Set.empty
+  private def short: Boolean = worth > 0 && prompt.length < Session.shortPrompt
+  private var lastKept = 0
+  private def pointsFrom(from: Int): Seq[Int] =
+    val all = (marks.filter(m => m > from && m < prompt.length) ++ checkpoints(from)).distinct.sorted
+    if !short then all
+    else
+      var kept = from
+      all.filter { m =>
+        val yes = heads(m) || m - kept >= worth && prompt.length - m >= worth
+        if yes then kept = m
+        yes
+      }
+
   /** how far the prompt is fed (-1: not begun) and how long it is: a long prefill's progress */
   def prefillAt: Int = at
   def promptLength: Int = prompt.length
@@ -243,7 +262,8 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
               case None => state = made(model.newState()); at = 0
             old.close()
         cached = at
-        points = (marks.filter(m => m > at && m < prompt.length) ++ checkpoints(at)).distinct.sorted
+        points = pointsFrom(at)
+        lastKept = at
         chunksFed = 0
       // ANOTHER SESSION may have computed a longer prefix since this one began (two agents, one system prompt): at a
       // chunk boundary adopt it - the state replaced, the work after it done again from there, the cached count its
@@ -255,10 +275,17 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
             old.close()
             at = m
             cached = m
-            points = (marks.filter(m2 => m2 > at && m2 < prompt.length) ++ checkpoints(at)).distinct.sorted
+            points = pointsFrom(at)
+            lastKept = at
           case _ => ()
-      if prompt.length - at > 1 then
-        val next = points.find(_ > at).getOrElse(Int.MaxValue)
+      val next = points.find(_ > at).getOrElse(Int.MaxValue)
+      if short && !shareEnd && next == Int.MaxValue && prompt.length - at > 1 &&
+          prompt.length - at <= math.max(1, chunk) then
+        // THE REST IN ONE PASS, the last token with it: its pick is the answer's first
+        begin()
+        y.nn.eval()
+        at = prompt.length - 1
+      else if prompt.length - at > 1 then
         val m = math.min(math.min(math.max(1, chunk), prompt.length - at - 1), next - at)
         model.foresee(prompt, at + m, math.min(prompt.length - 1, at + m + math.max(1, chunk)))
         if !drafting then Scope(carry)(model.logits(Mlx.ints(prompt.slice(at, at + m), 1, m), state.nn).eval())
@@ -272,6 +299,7 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
         if shareEnd && cache != null && prompt.length - at == 1 && at != next then
           cache.nn.add(keyed.take(at), state.nn.snapshot())
         if at == next && cache != null then
+          lastKept = at
           val mark = marks.contains(at)
           cache.nn.add(keyed.take(at), state.nn.snapshot(), durable = marks.headOption.contains(at))
           // a CHECKPOINT (not a mark) replaces the one before it: a long prompt keeps its latest place, not each
@@ -281,6 +309,25 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
       measure()
       prompt.length - at > 1
 
+  /** what is left of the prompt fed, the answer's first pick (`y`) from its last token */
+  private def begin(): Unit =
+    started = true
+    val n = prompt.length - at
+    val input = Scope(carry)(Mlx.ints(prompt.drop(at), 1, n))
+    if !drafting then y = step(input)
+    else
+      val h = Scope(carry)(model.hiddenStates(input, state.nn, all = n > 1))
+      if n == 1 then pendingH = h
+      else
+        // the draft layer fed too: each position's hidden state and the token after it, but the last's (pending)
+        val d = h.dim(2)
+        Scope(carry)(model.draft(slice(h, Seq(0, 0, 0), Seq(1, n - 1, d)),
+          Mlx.ints(prompt.drop(at + 1), 1, n - 1), draftState.nn).eval())
+        pendingH = Scope(carry)(contiguous(slice(h, Seq(0, n - 1, 0), Seq(1, n, d))).eval())
+        carry.release(h)
+      y = Scope(carry)(sampling.pick(model.head(pendingH.nn)))
+    carry.release(input)
+
   /** the next token, or none: the end of the turn (a stop token, not given), or `maxTokens` made */
   def next(): Option[Int] =
     if finished then None
@@ -288,13 +335,7 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
     else
       if !started then
         while prefillStep() do ()
-        started = true
-        val input = Scope(carry)(Mlx.ints(prompt.drop(at), 1, prompt.length - at))
-        if !drafting then y = step(input)
-        else
-          pendingH = Scope(carry)(model.hiddenStates(input, state.nn, all = false))
-          y = Scope(carry)(sampling.pick(model.head(pendingH.nn)))
-        carry.release(input)
+        if !started then begin()
       // the drafts go when others decode beside it, and are back when it is alone again
       if draftState != null && made > 0 then
         if drafting && crowded then goPlain()
@@ -310,7 +351,6 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
           ready += last
           text += last
         else drafted()
-        if made == 0 then firstAt = System.nanoTime()
         return give(ready.dequeue())
       val current = y.nn
       // a guess likely only if the last two tokens given were seen before: then the chosen one read now (no step
@@ -348,7 +388,6 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
         if checking then
           text += token
           if resting > 0 then resting -= 1
-      if made == 0 then firstAt = System.nanoTime()
       give(ready.dequeue())
 
   /** A PORT'S TOKEN READ (and told to it): the port's choices or its forced tokens taken after it, then the next step
@@ -399,6 +438,8 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
 
   /** a token given: the end at a stop token or `maxTokens` */
   private def give(token: Int): Option[Int] =
+    // (a neighbour's round may have made the first one before this session was asked)
+    if made == 0 then firstAt = System.nanoTime()
     made += 1
     if made % 32 == 0 then measure()
     if stops(token) || made >= maxTokens then
@@ -408,7 +449,7 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
       // the answer's state kept when the stop token is the last fed: its step run to the end first (its state then
       // computed, not a graph holding the one before)
       // (fed as far as given, the stop token too); else the stop token fed now when all before it were and no more
-      if stopped && cache != null then
+      if stopped && cache != null && !(short && prompt.length + fed.length - lastKept < worth) then
         if fed.length == made && fed.last == token then
           if y != null then y.nn.eval()
           keepNow()
@@ -614,7 +655,9 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
         if started then
           if pendingH != null then { carry.release(pendingH.nn); pendingH = null }
           if pendingT != null then { carry.release(pendingT.nn); pendingT = null }
-          if made + ready.length < maxTokens then
+          // begun, no token asked for yet: its first pick is pending already, all before it fed - as a plain one's
+          if y != null then ()
+          else if made + ready.length < maxTokens then
             y = step(Scope(carry)(ints(Array(last), 1, 1)))
             fedMore(Array(last))
           else due = true
@@ -697,6 +740,8 @@ object Session:
    * (MLX_SCALA_RELOOK_EVERY, 8): a lookup scans the cache's entries, so not every chunk */
   @volatile var relookEvery: Int =
     math.max(1, sys.env.get("MLX_SCALA_RELOOK_EVERY").flatMap(_.toIntOption).getOrElse(8))
+  /** a prompt under this many tokens is short: `worth` */
+  val shortPrompt = 2048
   /** a prompt's tokens a pass */
   val chunk = 2048
   /** a long prompt's state kept every this many tokens (MLX_SCALA_CHECKPOINT; 0: never) */

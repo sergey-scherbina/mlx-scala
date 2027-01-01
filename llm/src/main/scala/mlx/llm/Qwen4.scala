@@ -176,6 +176,16 @@ object NGram:
     }
 
 object Qwen4:
+  private[llm] type Q = (Arr, Arr, Arr, Int, Int)
+  /** some layers' experts from another directory (`Qwen4.expertsOf`) */
+  final class Others private[llm] (private[llm] val layers: Map[Int, (Q, Q, Q)], scope: Scope):
+    def at: Vector[Int] = layers.keys.toVector.sorted
+    private[llm] var exact: Map[Int, Picks] = Map.empty
+    /** the experts of each layer that stay the model's own (none named: the whole layer is the other's) */
+    def keep(own: Map[Int, Vector[Int]], experts: Int): Unit =
+      exact = own.collect { case (i, es) if layers.contains(i) && es.nonEmpty => i -> Picks(es, experts)(using scope) }
+    def close(): Unit = scope.close()
+
   /** the bits a KV cache is kept in by a snapshot (prefix cache, disk): 8 (about half the bytes), 0: as it is; the live
    * cache stays dense. MLX_SCALA_KV_SNAP_BITS */
   @volatile var kvSnapBits: Int = sys.env.get("MLX_SCALA_KV_SNAP_BITS").flatMap(_.toIntOption).getOrElse(8)
@@ -486,6 +496,49 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
       val e = blocks(layer).experts
       squeezed = squeezed.updated(layer, (again(e._1), again(e._2), again(e._3)))
 
+  /** THE EXPERTS OF ANOTHER DIRECTORY of this model (`Requant.experts` wrote it), the layers whose width there is not
+   * this one's: mapped from its files, no memory until a pass runs on them, and then the OS's to take back.
+   * What compares a squeezed model with this one where two do not fit (`Beside`) */
+  def expertsOf(dir: Path): Qwen4.Others =
+    val there = Qwen4Config(Json.fromText(Files.readString(dir.resolve("config.json"))))
+    require(there.layers == layers && there.experts == experts && there.expertDim == expertDim, s"$dir: another model")
+    val scope = new Scope
+    try
+      given Scope = scope
+      val differ = (0 until layers).filter { i =>
+        there.quantized.getOrElse(s"${hotName(i)}.up_proj", (there.groupSize, there.bits)) !=
+          quantized.getOrElse(s"${hotName(i)}.up_proj", (groupSize, bits)) }
+      val prefixes = differ.map(hotName).toSet
+      val shards = SafeTensors.shards(dir)
+        .filter(f => SafeTensors.header(f).tensors.exists((k, _) => prefixes(k.split('.').dropRight(2).mkString("."))))
+      val all = shards.flatMap(SafeTensors.map(_, k => prefixes(k.split('.').dropRight(2).mkString(".")))).toMap
+      val (ours, rest) = all.partition((k, _) => prefixes(k.split('.').dropRight(2).mkString(".")))
+      rest.values.foreach(scope.release)
+      def q(i: Int, n: String) =
+        val m = s"${hotName(i)}.$n"
+        val (gs, b) = there.quantized.getOrElse(m, (there.groupSize, there.bits))
+        (ours(s"$m.weight"), ours(s"$m.scales"), ours(s"$m.biases"), gs, b)
+      Qwen4.Others(differ.map(i => i -> (q(i, "gate_proj"), q(i, "up_proj"), q(i, "down_proj"))).toMap, scope)
+    catch case e: Throwable => { scope.close(); throw e }
+
+  /** `f` on those experts in place of its own; the model is as it was when this returns or throws. On the one thread
+   * MLX runs on, and what `f` makes must be computed (`eval`) before it returns */
+  def on[A](others: Qwen4.Others)(f: => A): A =
+    require(expertSlots == 0, "other experts: the model is on hot experts")
+    val (was, wasExact) = (squeezed, exactPicks)
+    squeezed = was ++ others.layers
+    exactPicks = others.exact
+    try f finally { squeezed = was; exactPicks = wasExact }
+  /** of the layers in `squeezed`, those where some experts stay the model's own (`Picks`) */
+  @volatile private var exactPicks: Map[Int, Picks] = Map.empty
+
+  /** how often each layer asks each of its experts over `ids`: [layers][experts] added to `into` */
+  def countPicks(ids: Array[Int], from: Int, into: Array[Array[Long]]): Unit =
+    val s = new Scope
+    val was = Qwen4.routingCounts
+    Qwen4.routingCounts = into
+    try answerLogits(ids, from)(using s) finally { Qwen4.routingCounts = was; s.close() }
+
   // THE EXPERTS FAVOURED: a layer's gates multiplied by this [1, 1, experts] mask (1 + alpha resident, 1 the rest) for
   // the PICKS only; the picks' weights stay the model's own gates
   @volatile private var biasMask: Map[Int, Arr] = Map.empty
@@ -783,13 +836,17 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
     def glu(v: Arr, idx: Arr, sorted: Boolean, on: (Q, Q, Q) = squeezed.getOrElse(l.i, l.experts)) =
       def at(t: Q, u: Arr) = gatherQmm(u, t._1, t._2, t._3, idx, transpose = true, t._4, t._5, sorted)
       at(on._3, swiglu(at(on._1, v), at(on._2, v)))
+    // on all of the experts, mapped: this layer's own, another directory's, or each pick by its own way
+    def mapped(v: Arr, idx: Arr, sorted: Boolean): Arr = exactPicks.get(l.i).filter(_ => squeezed.contains(l.i)) match
+      case Some(p) => p(idx)(glu(v, _, false, l.experts), glu(v, _, false, squeezed(l.i)))
+      case None => glu(v, idx, sorted)
     val xe = expandDims(expandDims(x, -2), -2)
     val k = expertsPerToken
     val y =
       if n * k < 64 then
         // a step's few picks on the hot experts, when there are: read to the CPU, the missing ones read in, the picks
         // mapped to their slots; more distinct experts than slots (a pass of several tokens): on all of them, mapped
-        if hot == null then squeeze(glu(xe, inds, sorted = false), -2)
+        if hot == null then squeeze(mapped(xe, inds, sorted = false), -2)
         else
           // READ AHEAD (as Qwen3.5's): the next layer's router on this layer's input guesses its picks, read in on a thread
           // while the GPU computes; the guess and these picks come to the CPU in one wait
@@ -803,7 +860,7 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
               val Seq(p, g) = readInts(Seq(inds, guess)): @unchecked
               nextHot.get.prefetch(g)
               p
-          if picks.distinct.length > hot.slots then squeeze(glu(xe, inds, sorted = false), -2)
+          if picks.distinct.length > hot.slots then squeeze(mapped(xe, inds, sorted = false), -2)
           else
             val slots = astype(ints(hot.slotsOf(picks), 1, n, k), Dtype.UInt32)
             def s(t: Q, at: Int): Q = (hot.buffers(at), hot.buffers(at + 1), hot.buffers(at + 2), t._4, t._5)
@@ -814,7 +871,7 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
         val order = argsort(flat, 0)
         val inverse = argsort(order, 0)
         val rows = take(reshape(xe, n, 1, x.dim(-1)), floorDivide(order, astype(int(k), order.dtype)), 0)
-        val sortedY = glu(rows, take(flat, order, 0), sorted = true)
+        val sortedY = mapped(rows, take(flat, order, 0), sorted = true)
         squeeze(reshape(take(sortedY, inverse, 0), 1, n, k, 1, sortedY.dim(-1)), -2)
     val mixed = sum(multiply(y, expandDims(astype(scores, y.dtype), -1)), -2)
     val shared = l.sharedDown(swiglu(l.sharedGate(x), l.sharedUp(x)))
