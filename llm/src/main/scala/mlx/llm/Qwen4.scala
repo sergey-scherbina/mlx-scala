@@ -262,6 +262,8 @@ object Qwen4:
   /** with `fusedProj`, a linear layer's step of at most 16 positions in four kernels (`DecodeKernels.prep`, the delta
    * rule, `gated`, the output), not ~35 (MLX_SCALA_DELTA=0: MLX's operations) */
   @volatile var fusedDelta = !sys.env.get("MLX_SCALA_DELTA").contains("0")
+  /** `fusedDelta` in a batch's round too, each row's own part in its kernels (MLX_SCALA_ROWS=0: MLX's operations) */
+  @volatile var fusedRows = !sys.env.get("MLX_SCALA_ROWS").contains("0")
   /** the longest pass `fusedDelta` and `fusedMoeEnd` take (MLX_SCALA_FUSED_MOST; 16: a decode's passes alone, a
    * prompt's chunk by MLX's operations) */
   @volatile var fusedMost: Int = sys.env.get("MLX_SCALA_FUSED_MOST").flatMap(_.toIntOption).getOrElse(16)
@@ -973,7 +975,10 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
   /** A LINEAR LAYER'S STEP IN FOUR KERNELS (`Qwen4.fusedDelta`): the joined projection r [1, n, W], the delta rule's
    * inputs in one (`DecodeKernels.prep`), the delta rule, its gated norm in one, and the output projection */
   private def linearFused(l: Layer, r: Arr, st: LinearState)(using Scope): Arr =
-    val n = r.dim(1)
+    l.out(DecodeKernels.gated(linearOwn(l, r, st), l.gNorm, r, l.linIn.offset(1), eps))
+
+  /** what is a sequence's own in it: the convolution and the delta rule from its state, the state moved on */
+  private def linearOwn(l: Layer, r: Arr, st: LinearState)(using Scope): Arr =
     val dt = r.dtype
     val past = if st.conv != null then st.conv.nn else zeroWindows.getOrElseUpdate(dt, {
       given Scope = own
@@ -981,8 +986,7 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
     })
     val Vector(q, k, v, g, beta, keep, input) = DecodeKernels.prep(r, past, l.conv, l.aLog, l.dtBias, inv,
       linearKeyHeads, linearKeyDim, linearValueHeads, linearValueDim, l.linIn.offset(2)): @unchecked
-    val y = deltaRule(q, k, v, g, beta, st, keep, input, n, dt)
-    l.out(DecodeKernels.gated(y, l.gNorm, r, l.linIn.offset(1), eps))
+    deltaRule(q, k, v, g, beta, st, keep, input, r.dim(1), dt)
 
   /** the delta rule over n positions from the layer's state, the state and the convolution's window moved on */
   private def deltaRule(q: Arr, k: Arr, v: Arr, g: Arr, beta: Arr, st: LinearState, keep: Arr, input: Arr, n: Int,
@@ -1016,6 +1020,11 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
   // delta rule a row at a time from its own state, then the gated norm and the output projection over the B rows
   private def linearRows(l: Layer, x: Arr, sts: Seq[LinearState])(using Scope): Arr =
     val b = sts.length
+    val whole = if Qwen4.fusedRows && Qwen4.fusedDelta && !differentiable then l.linIn.whole(x) else null
+    if whole != null then
+      val r = whole.nn
+      val ys = concatenate(sts.zipWithIndex.map((st, i) => linearOwn(l, rowOf(r, i), st)), 1)
+      return l.out(DecodeKernels.gated(ys, l.gNorm, r, l.linIn.offset(1), eps))
     val n = 1
     val dt = x.dtype
     val Seq(qkv, zr, ar, br) = l.linIn(x): @unchecked
