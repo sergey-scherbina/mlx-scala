@@ -235,11 +235,15 @@ object Qwen4:
   @volatile var qsaKernel = !sys.env.get("MLX_SCALA_QSA").contains("0")
   /** A STATE KEPT BY A DECODE STEP (an indexer's raw keys and blocks, a PLE window) is started, not waited for: it hangs
    * on the whole pass so far, so a wait here, a layer and a row each, had the CPU and the GPU take turns (66% of the
-   * MLX thread's time was in it). A prompt's chunk (`n` tokens) waits: with several layers in flight it holds more */
+   * MLX thread's time was in it). A prompt's chunk of more than `aheadMost` tokens waits: with several layers in
+   * flight it holds more */
   @volatile var ahead = !sys.env.get("MLX_SCALA_AHEAD").contains("0")
   /** a pass of guesses gone back into exactly (each position's state recorded); off: the kept tokens fed again */
   @volatile var exactRewind = true
-  private[llm] def kept(a: Arr, n: Int): Arr = if ahead && n <= 8 then a.evalAsync() else a.eval()
+  /** the longest pass whose kept states are started, not waited for (MLX_SCALA_AHEAD_MOST): a step and its guesses are
+   * under 8, a short prompt tens or hundreds */
+  @volatile var aheadMost: Int = sys.env.get("MLX_SCALA_AHEAD_MOST").flatMap(_.toIntOption).getOrElse(8)
+  private[llm] def kept(a: Arr, n: Int): Arr = if ahead && n <= aheadMost then a.evalAsync() else a.eval()
   /** query heads of one KV head a Qsa threadgroup serves: K and V once for all of them (2 is the measured best) */
   @volatile var qsaHeads = 2
   /** a prompt's next chunk's n-gram rows read while this one is computed (MLX_SCALA_ROWS_AHEAD=0: off) */
