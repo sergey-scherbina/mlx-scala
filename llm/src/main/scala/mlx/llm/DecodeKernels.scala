@@ -69,7 +69,7 @@ object DecodeKernels:
     val n = r.dim(1); val wd = r.dim(2); val kd = hk * dk; val c = 2 * kd + hv * dv; val k = w.dim(1)
     require(dk == 128 && c % 128 == 0 && hv <= 128, "the prep kernel: heads of 128")
     val dt = r.dtype
-    prepKernel(Seq(r, past, w, aLog, dtBias, floats(Array(scale), 1)),
+    prepKernel(Seq(r, past, w, aLog, dtBias, HyperKernels.constant(scale)),
       Seq(Seq(1, n, hk, dk), Seq(1, n, hk, dk), Seq(1, n, hv, dv), Seq(1, n, hv), Seq(1, n, hv), Seq(1, k - 1, c),
         Seq(1, k - 1 + n, c)), Seq.fill(7)(dt), (c + 128, n, 1), (128, 1, 1),
       Seq("T" -> dt, "C" -> c, "W" -> wd, "K" -> k, "N" -> n, "D" -> 128, "KD" -> kd, "HV" -> hv, "AOFF" -> aOff))
@@ -92,7 +92,7 @@ object DecodeKernels:
    * `zOff`: [1, n, hv·dv] — seven operations in one */
   def gated(y: Arr, w: Arr, r: Arr, zOff: Int, eps: Float)(using Scope): Arr =
     val n = y.dim(1); val hv = y.dim(2); val dv = y.dim(3)
-    gatedKernel(Seq(y, w, r, floats(Array(eps), 1)), Seq(Seq(1, n, hv * dv)), Seq(y.dtype), (hv * dv, n, 1), (dv, 1, 1),
+    gatedKernel(Seq(y, w, r, HyperKernels.constant(eps)), Seq(Seq(1, n, hv * dv)), Seq(y.dtype), (hv * dv, n, 1), (dv, 1, 1),
       Seq("T" -> y.dtype, "VD" -> hv * dv, "DV" -> dv, "W" -> r.dim(2), "ZOFF" -> zOff)).head
 
   private val combineKernel = Kernel("okm_moe_combine", Seq("y", "s0", "r", "shared"), Seq("out"), """

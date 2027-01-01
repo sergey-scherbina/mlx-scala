@@ -66,3 +66,20 @@ class HyperKernelsSuite extends munit.FunSuite:
         val want = xs((row * hc + h) * d + i) + bs(row * d + i).toDouble * gs(row * hc + h)
         val got = back((row * hc + h) * d + i)
         assert(math.abs(got - want) <= math.abs(want) / 128 + 1e-5, s"back $row $h $i: $got $want")
+
+  for n <- Seq(1, 3) do
+    test(s"the branch back and the next norm in one kernel are the two kernels', bit for bit ($n tokens)"):
+      given s: Scope = new Scope
+      val rnd = new java.util.Random(31 + n)
+      def noise(size: Float, shape: Int*) =
+        astype(floats(Array.fill(shape.product)(rnd.nextGaussian().toFloat * size), shape*), Dtype.BFloat16).eval()
+      val x = noise(20f, 1, n, hc * d)
+      val branch = noise(3f, 1, n, d)
+      val gate = noise(1f, 1, n, hc)
+      val w = add(floats(Array.fill(hc * d)(rnd.nextGaussian().toFloat * 0.2f), hc, d), scalar(1f)).eval()
+      val (out, normed) = HyperKernels.backNorm(x, branch, gate, w, hc, 1e-6f)
+      val two = HyperKernels.back(x, branch, gate, hc)
+      assertEquals(f32(out).toSeq, f32(two).toSeq)
+      assertEquals(f32(normed).toSeq, f32(HyperKernels.norm(two, w, hc, 1e-6f)).toSeq)
+      s.close()
+  private def f32(a: Arr)(using Scope) = astype(a, Dtype.Float32).toFloats

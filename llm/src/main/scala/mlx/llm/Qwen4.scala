@@ -261,6 +261,9 @@ object Qwen4:
   /** the mixture's end (weights normalised, summed, the shared expert gated in) one kernel
    * (MLX_SCALA_MOE_END=0: MLX's operations) */
   @volatile var fusedMoeEnd = !sys.env.get("MLX_SCALA_MOE_END").contains("0")
+  /** with `fusedLow`, the attention's branch back into the streams and the experts' hyper-connection's norm one
+   * kernel (`HyperKernels.backNorm`: the same numbers); MLX_SCALA_BACK_NORM=0: two */
+  @volatile var fusedBackNorm = !sys.env.get("MLX_SCALA_BACK_NORM").contains("0")
   /** queries per gathered group */
   val gatherGroup = 128
   /** the picks of each layer's experts counted over every pass (prefill and decode), `[layer][expert]` — for choosing
@@ -666,10 +669,14 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
       if inject == null then null
       else sideBySide(s"$prefix.input_mix_weight_down", s"$prefix.block_inject_weight")
     private def lowrank: Int = down.outDim
-    def apply(x: Arr)(using Scope): (Arr, Arr | Null) =
+    /** the per-stream norm's weight [hc, H] (1 + w) */
+    def weight: Arr = norm
+    /** the branch's input and gate from the streams x; `pre`: x normed already (`backNorm`) */
+    def apply(x: Arr, pre: Arr | Null = null)(using Scope): (Arr, Arr | Null) =
       val n = x.dim(1)
       val fused = Qwen4.fusedHyper && !differentiable
-      val normed = if fused then HyperKernels.norm(x, norm, hcCount, eps) else groupNorm(x, norm)
+      val normed = if pre != null then pre.nn
+        else if fused then HyperKernels.norm(x, norm, hcCount, eps) else groupNorm(x, norm)
       val flat = reshape(normed, 1, n, streamDim)
       if fused && Qwen4.fusedLow && both != null then
         val (act, gate) = HyperKernels.low(both.nn(flat), lowrank, hcCount)
@@ -685,6 +692,12 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
       (mixed, gate)
 
   /** the branch's output [1, n, H] back into the streams [1, n, hc·H]: x + branch · gate, per stream */
+  /** `back`, and the streams normed for the next hyper-connection `h` in the same kernel when fused (`backNorm`) */
+  private def backThen(x: Arr, branch: Arr, gate: Arr, h: Hyper)(using Scope): (Arr, Arr | Null) =
+    if Qwen4.fusedHyper && Qwen4.fusedLow && Qwen4.fusedBackNorm && !differentiable then
+      HyperKernels.backNorm(x, branch, gate, h.weight, hcCount, eps)
+    else (back(x, branch, gate), null)
+
   private def back(x: Arr, branch: Arr, gate: Arr)(using Scope): Arr =
     if Qwen4.fusedHyper && Qwen4.fusedLow && !differentiable then return HyperKernels.back(x, branch, gate, hcCount)
     val n = x.dim(1)
@@ -1323,8 +1336,8 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
     val branch = sts.head.caches(i) match
       case _: LinearState => linearRows(l, mixed, sts.map(_.caches(i).asInstanceOf[LinearState]))
       case _: LongKv => attentionRows(l, mixed, sts.map(_.caches(i).asInstanceOf[LongKv]), sts.map(_.index(i)))
-    val a = back(x, branch, gate.nn)
-    val (mixed2, gate2) = l.mlpHyper(a)
+    val (a, pre) = backThen(x, branch, gate.nn, l.mlpHyper)
+    val (mixed2, gate2) = l.mlpHyper(a, pre)
     back(a, moe(l, mixed2), gate2.nn)
 
   override def stepMany(ids: Arr, states: Seq[Model.State])(using s: Scope): Arr =
@@ -1347,8 +1360,8 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
     val branch = stage(if l.linear then "linear" else "attention")(cache match
       case s: LinearState => linearAttention(l, mixed, s)
       case c: LongKv => attention(l, mixed, c, index.nn))
-    val a = stage("back1")(back(x, branch, gate.nn))
-    val (mixed2, gate2) = stage("mlpHyper")(l.mlpHyper(a))
+    val (a, pre) = stage("back1")(backThen(x, branch, gate.nn, l.mlpHyper))
+    val (mixed2, gate2) = stage("mlpHyper")(l.mlpHyper(a, pre))
     val m = stage("moe")(moe(l, mixed2))
     stage("back2")(back(a, m, gate2.nn))
 
