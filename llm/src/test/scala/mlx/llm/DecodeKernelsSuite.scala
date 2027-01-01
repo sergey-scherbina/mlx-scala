@@ -76,3 +76,24 @@ class DecodeKernelsSuite extends munit.FunSuite:
       val gate = sigmoid(astype(slice(r, Seq(0, 0, 1029), Seq(1, n, 1030)), Dtype.Float32))
       near(got, add(mixed, multiply(gate, astype(shared, Dtype.Float32))), "combine")
       s.close()
+
+  for n <- Seq(1, 3, 16) do
+    test(s"the picks of $n tokens are MLX's softmax, argpartition and takeAlong's"):
+      given s: Scope = new Scope
+      val rnd = new java.util.Random(40 + n)
+      val (e, k) = (256, 8)
+      val logits = astype(floats(Array.fill(n * e)(rnd.nextGaussian().toFloat * 2), 1, n, e), Dtype.BFloat16).eval()
+      val (inds, s0) = DecodeKernels.route(logits, k)
+      assertEquals((inds.shape.toSeq, inds.dtype, s0.shape.toSeq), (Seq(1, n, k), Dtype.UInt32, Seq(1, n, k)))
+      val gates = softmax(logits, -1)
+      val want = slice(argpartition(gates, e - k, -1), Seq(0, 0, e - k), Seq(1, n, e))
+      val (got, wanted) = (astype(inds, Dtype.Int32).toInts, astype(want, Dtype.Int32).toInts)
+      val gs = f32(gates)
+      val mine = f32(s0)
+      for t <- 0 until n do
+        // the same gates picked (equal gates, bf16's ties, may be other experts)
+        def of(ix: Array[Int]) = ix.slice(t * k, t * k + k).map(i => gs(t * e + i)).sorted.toSeq
+        assertEquals(of(got), of(wanted), s"token $t")
+        assertEquals(got.slice(t * k, t * k + k).distinct.length, k, s"token $t: distinct")
+        for j <- 0 until k do assertEquals(mine(t * k + j), gs(t * e + got(t * k + j)), s"token $t gate $j")
+      s.close()

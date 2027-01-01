@@ -48,10 +48,11 @@ import mlx.*
   val modes = only.getOrElse(if ab then Seq("base", "proj", "delta", "moe", "all") else Seq("all"))
   def set(m: String): Unit =
     Qwen4.fusedHyper = m != "ops"; Qwen4.fusedLow = m != "ops"
-    Qwen4.fusedProj = Set("proj", "delta", "all", "bn")(m)
-    Qwen4.fusedDelta = Set("delta", "all", "bn")(m)
-    Qwen4.fusedMoeEnd = Set("moe", "all", "bn")(m)
-    Qwen4.fusedBackNorm = m == "bn"
+    Qwen4.fusedProj = Set("proj", "delta", "all", "bn", "rt")(m)
+    Qwen4.fusedDelta = Set("delta", "all", "bn", "rt")(m)
+    Qwen4.fusedMoeEnd = Set("moe", "all", "bn", "rt")(m)
+    Qwen4.fusedBackNorm = Set("bn", "rt")(m)
+    Qwen4.fusedRoute = m == "rt"
   // the logits after the prompt, after each of 16 tokens fed one by one and of 4 threes (a pass checking drafts)
   def logits(m: String): Array[Float] =
     set(m)

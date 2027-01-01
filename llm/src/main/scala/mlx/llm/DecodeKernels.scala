@@ -113,3 +113,56 @@ object DecodeKernels:
     val n = y.dim(1); val k = y.dim(2); val h = y.dim(3)
     combineKernel(Seq(y, s0, r, shared), Seq(Seq(1, n, h)), Seq(shared.dtype), (h, n, 1), (256, 1, 1),
       Seq("T" -> shared.dtype, "K" -> k, "H" -> h, "W" -> r.dim(2), "ROFF" -> rOff)).head
+
+  private val routeKernel = Kernel("okm_moe_route", Seq("logits"), Seq("inds", "s0"), """
+    uint e = thread_position_in_threadgroup.x;
+    uint t = threadgroup_position_in_grid.y;
+    uint lane = thread_index_in_simdgroup;
+    uint sg = simdgroup_index_in_threadgroup;
+    threadgroup float red[E / 32];
+    threadgroup uint redi[E / 32];
+    threadgroup uint winner;
+    float v = static_cast<float>(logits[t * E + e]);
+    float m = simd_max(v);
+    if (lane == 0) red[sg] = m;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    m = red[0];
+    for (int i = 1; i < E / 32; ++i) m = max(m, red[i]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float ex = exp(v - m);
+    float s = simd_sum(ex);
+    if (lane == 0) red[sg] = s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float total = 0;
+    for (int i = 0; i < E / 32; ++i) total += red[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // picked by the gate before it is rounded (ties of the rounded gates go to the larger one), kept rounded as MLX's
+    float key = ex / total;
+    bool taken = false;
+    for (int j = 0; j < K; ++j) {
+      float cand = taken ? -1.0f : key;
+      float best = simd_max(cand);
+      uint idx = simd_min(cand == best ? e : 0xffffffffu);
+      if (lane == 0) { red[sg] = best; redi[sg] = idx; }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (e == 0) {
+        float bv = red[0]; uint bi = redi[0];
+        for (int i = 1; i < E / 32; ++i)
+          if (red[i] > bv || (red[i] == bv && redi[i] < bi)) { bv = red[i]; bi = redi[i]; }
+        inds[t * K + j] = bi;
+        s0[t * K + j] = static_cast<T>(bv);  // the winner's own gate, rounded
+        winner = bi;
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      taken = taken || e == winner;
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  """)
+  /** the router's logits [1, n, E] to the k experts picked [1, n, k] (uint32) and their gates [1, n, k]: softmax, the
+   * k largest gates (ties: the lower expert), as MLX's softmax, argpartition and takeAlong — four operations in one */
+  def route(logits: Arr, k: Int)(using Scope): (Arr, Arr) =
+    val n = logits.dim(1); val e = logits.dim(2)
+    require(e % 32 == 0 && e <= 1024, "the route kernel: experts a multiple of 32, at most 1024")
+    val out = routeKernel(Seq(logits), Seq(Seq(1, n, k), Seq(1, n, k)), Seq(Dtype.UInt32, logits.dtype), (e, n, 1),
+      (e, 1, 1), Seq("T" -> logits.dtype, "E" -> e, "K" -> k))
+    (out(0), out(1))

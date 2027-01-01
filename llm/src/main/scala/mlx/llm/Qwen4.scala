@@ -264,6 +264,9 @@ object Qwen4:
   /** with `fusedLow`, the attention's branch back into the streams and the experts' hyper-connection's norm one
    * kernel (`HyperKernels.backNorm`: the same numbers); MLX_SCALA_BACK_NORM=0: two */
   @volatile var fusedBackNorm = !sys.env.get("MLX_SCALA_BACK_NORM").contains("0")
+  /** a step's expert picks (softmax, top k, their gates) one kernel (`DecodeKernels.route`) where nothing reweighs
+   * them (no pruning, bias or favour); MLX_SCALA_ROUTE=0: MLX's operations */
+  @volatile var fusedRoute = !sys.env.get("MLX_SCALA_ROUTE").contains("0")
   /** queries per gathered group */
   val gatherGroup = 128
   /** the picks of each layer's experts counted over every pass (prefill and decode), `[layer][expert]` — for choosing
@@ -860,22 +863,28 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
   /** the experts' mixture on x [1, n, H] */
   private def moe(l: Layer, x: Arr)(using Scope): Arr =
     val n = x.dim(1)
-    val gates0 = softmax(matmul(x, transpose(l.router, 1, 0)), -1)
-    // PRUNED experts (`prune`): their gates zero, the rest renormalised below as the picks' scores are
-    val gates = pruneMask.get(l.i).fold(gates0)(m => multiply(gates0, m))
-    // FAVOURED experts (`favour`, `favourLive`): picked from gates raised for them, weighted by the model's own
+    val logits = matmul(x, transpose(l.router, 1, 0))
     val hot = if n * expertsPerToken < 64 then hotExperts.get(l.hotKey).orNull else null
-    val live = if hot == null || favourLive <= 0f then None else
-      val flags = hot.residentFlags
-      Some(astype(floats(Array.tabulate(experts)(e => if flags(e) then 1f + favourLive else 1f), 1, 1, experts),
-        Dtype.BFloat16))
-    val pickFrom = biasMask.get(l.i).orElse(live).fold(gates)(m => multiply(gates, m))
-    val inds = held(slice(argpartition(pickFrom, experts - expertsPerToken, -1), Seq(0, 0, experts - expertsPerToken),
-      Seq(1, n, experts)))
+    val favoured = hot != null && favourLive > 0f
+    // THE PICKS IN ONE KERNEL (`Qwen4.fusedRoute`): softmax, the top k and their gates, when nothing reweighs them
+    val routed = Qwen4.fusedRoute && n <= 16 && !differentiable && !favoured && !pruneMask.contains(l.i) &&
+      !biasMask.contains(l.i)
+    val (inds, s0) = if routed then DecodeKernels.route(logits, expertsPerToken) else
+      val gates0 = softmax(logits, -1)
+      // PRUNED experts (`prune`): their gates zero, the rest renormalised below as the picks' scores are
+      val gates = pruneMask.get(l.i).fold(gates0)(m => multiply(gates0, m))
+      // FAVOURED experts (`favour`, `favourLive`): picked from gates raised for them, weighted by the model's own
+      val live = if !favoured then None else
+        val flags = hot.nn.residentFlags
+        Some(astype(floats(Array.tabulate(experts)(e => if flags(e) then 1f + favourLive else 1f), 1, 1, experts),
+          Dtype.BFloat16))
+      val pickFrom = biasMask.get(l.i).orElse(live).fold(gates)(m => multiply(gates, m))
+      val picked = held(slice(argpartition(pickFrom, experts - expertsPerToken, -1),
+        Seq(0, 0, experts - expertsPerToken), Seq(1, n, experts)))
+      (picked, takeAlong(gates, picked, -1))
     if Qwen4.routingCounts != null then
       val c = Qwen4.routingCounts.nn(math.min(l.i, layers - 1))
       inds.toInts.foreach(e => c(e) += 1)
-    val s0 = takeAlong(gates, inds, -1)
     type Q = (Arr, Arr, Arr, Int, Int)
     def glu(v: Arr, idx: Arr, sorted: Boolean, on: (Q, Q, Q) = squeezed.getOrElse(l.i, l.experts)) =
       def at(t: Q, u: Arr) = gatherQmm(u, t._1, t._2, t._3, idx, transpose = true, t._4, t._5, sorted)
