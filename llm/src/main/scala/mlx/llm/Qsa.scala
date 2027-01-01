@@ -174,7 +174,9 @@ object Qsa:
   """
 
   private val kernel = Kernel("qwen4_qsa_sparse_attention",
-    Seq("queries", "keys", "values", "block_indices", "query_ends", "scale", "k_size"), Seq("out"), source,
+    Seq("queries", "keys", "values", "block_indices", "query_ends", "scale", "k_size", "q_len"), Seq("out"),
+    "    const int Q_LEN = int(q_len[0]);\n" +  // an input: as a constant each new length compiled anew
+      source,
     "#include <metal_simdgroup>\nusing namespace metal;\n")
 
   /** THE ATTENTION of qs [1, heads, n, d] over keys and values [1, kvHeads, len, d]: each query only over the tokens
@@ -190,8 +192,8 @@ object Qsa:
     require(heads % g == 0 && (heads / kvHeads) % g == 0, s"$g heads a group of $heads heads and $kvHeads kv heads")
     val t = qs.dtype
     kernel(Seq(contiguous(qs), contiguous(keys), contiguous(values), contiguous(blocks), contiguous(ends),
-        floats(Array(scale), 1), ints(Array(len), 1)),
+        floats(Array(scale), 1), ints(Array(len), 1), ints(Array(n), 1)),
       Seq(Seq(1, heads, n, d)), Seq(t), (1024, (heads / g) * n, 1), (1024, 1, 1),
-      Seq("T" -> t, "D_SIZE" -> d, "Q_LEN" -> n, "NUM_Q_HEADS" -> heads, "NUM_KV_HEADS" -> kvHeads,
+      Seq("T" -> t, "D_SIZE" -> d, "NUM_Q_HEADS" -> heads, "NUM_KV_HEADS" -> kvHeads,
         "GQA_FACTOR" -> (heads / kvHeads), "BLOCK_SIZE" -> blockSize, "TOPK_BLOCKS" -> topk,
         "SELECTED_LENGTH" -> (topk * blockSize), "G" -> g)).head

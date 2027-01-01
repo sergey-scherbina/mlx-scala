@@ -258,6 +258,9 @@ object Qwen4:
   /** with `fusedProj`, a linear layer's step of at most 16 positions in four kernels (`DecodeKernels.prep`, the delta
    * rule, `gated`, the output), not ~35 (MLX_SCALA_DELTA=0: MLX's operations) */
   @volatile var fusedDelta = !sys.env.get("MLX_SCALA_DELTA").contains("0")
+  /** the longest pass `fusedDelta` and `fusedMoeEnd` take (MLX_SCALA_FUSED_MOST; 16: a decode's passes alone, a
+   * prompt's chunk by MLX's operations) */
+  @volatile var fusedMost: Int = sys.env.get("MLX_SCALA_FUSED_MOST").flatMap(_.toIntOption).getOrElse(16)
   /** the mixture's end (weights normalised, summed, the shared expert gated in) one kernel
    * (MLX_SCALA_MOE_END=0: MLX's operations) */
   @volatile var fusedMoeEnd = !sys.env.get("MLX_SCALA_MOE_END").contains("0")
@@ -920,7 +923,7 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
     val Seq(sg, su) = l.sharedIn(x): @unchecked
     val sr = l.sharedRouter(x)
     val shared = l.sharedDown(swiglu(sg, su))
-    if Qwen4.fusedMoeEnd && !differentiable && n <= 16 then DecodeKernels.combine(y, s0, sr, 0, shared)
+    if Qwen4.fusedMoeEnd && !differentiable && n <= Qwen4.fusedMost then DecodeKernels.combine(y, s0, sr, 0, shared)
     else
       val scores = divide(s0, sum(s0, -1, keepdims = true))
       val mixed = sum(multiply(y, expandDims(astype(scores, y.dtype), -1)), -2)
@@ -931,7 +934,7 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
   private def linearAttention(l: Layer, x: Arr, st: LinearState)(using Scope): Arr =
     val n = x.dim(1)
     val dt = x.dtype
-    val whole = if Qwen4.fusedDelta && n <= 16 && !differentiable then l.linIn.whole(x) else null
+    val whole = if Qwen4.fusedDelta && n <= Qwen4.fusedMost && !differentiable then l.linIn.whole(x) else null
     if whole != null then return linearFused(l, whole.nn, st)
     val Seq(qkv, zr, ar, br) = l.linIn(x): @unchecked
     val z = reshape(zr, 1, n, linearValueHeads, linearValueDim)
