@@ -159,7 +159,7 @@ object DecodeKernels:
     }
   """)
   /** the router's logits [1, n, E] to the k experts picked [1, n, k] (uint32) and their gates [1, n, k]: softmax, the
-   * k largest gates (ties: the lower expert), as MLX's softmax, argpartition and takeAlong — four operations in one */
+   * k largest gates (by the gate before it is rounded), as softmax, argpartition and takeAlong: four operations in one */
   def route(logits: Arr, k: Int)(using Scope): (Arr, Arr) =
     val n = logits.dim(1); val e = logits.dim(2)
     require(e % 32 == 0 && e <= 1024, "the route kernel: experts a multiple of 32, at most 1024")
