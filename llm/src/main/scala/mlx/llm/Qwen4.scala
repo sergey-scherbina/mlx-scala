@@ -263,7 +263,8 @@ object Qwen4:
    * rule, `gated`, the output), not ~35 (MLX_SCALA_DELTA=0: MLX's operations) */
   @volatile var fusedDelta = !sys.env.get("MLX_SCALA_DELTA").contains("0")
   /** the longest pass `fusedDelta` and `fusedMoeEnd` take (MLX_SCALA_FUSED_MOST; 16: a decode's passes alone, a
-   * prompt's chunk by MLX's operations) */
+   * prompt's chunk by MLX's operations). Measured by turns on a free gateway (2027-01-01): without the limit prompts of
+   * 120 and 240 tokens gain 1-2 %, within the noise, and those of 45 are slower (123 -> 150 ms): it stays */
   @volatile var fusedMost: Int = sys.env.get("MLX_SCALA_FUSED_MOST").flatMap(_.toIntOption).getOrElse(16)
   /** the mixture's end (weights normalised, summed, the shared expert gated in) one kernel
    * (MLX_SCALA_MOE_END=0: MLX's operations) */
