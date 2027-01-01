@@ -239,7 +239,11 @@ object Qwen4:
   @volatile var ahead = !sys.env.get("MLX_SCALA_AHEAD").contains("0")
   /** a pass of guesses gone back into exactly (each position's state recorded); off: the kept tokens fed again */
   @volatile var exactRewind = true
-  private[llm] def kept(a: Arr, n: Int): Arr = if ahead && n <= 8 then a.evalAsync() else a.eval()
+  /** the longest pass whose kept states are started, not waited for (MLX_SCALA_AHEAD_MOST): a step and its guesses are
+   * under 8, a short prompt tens or hundreds. Measured by turns on one load (2027-01-01): 512 against 8 gains nothing
+   * on prompts of 16 to 1100 tokens (-5..+2 %) */
+  @volatile var aheadMost: Int = sys.env.get("MLX_SCALA_AHEAD_MOST").flatMap(_.toIntOption).getOrElse(8)
+  private[llm] def kept(a: Arr, n: Int): Arr = if ahead && n <= aheadMost then a.evalAsync() else a.eval()
   /** query heads of one KV head a Qsa threadgroup serves: K and V once for all of them (2 is the measured best) */
   @volatile var qsaHeads = 2
   /** a prompt's next chunk's n-gram rows read while this one is computed (MLX_SCALA_ROWS_AHEAD=0: off) */
