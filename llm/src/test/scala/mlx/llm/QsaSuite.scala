@@ -39,7 +39,12 @@ class QsaSuite extends munit.FunSuite:
     val scale = (1.0 / math.sqrt(d)).toFloat
     val ref = attentionMasked(q, k, v, scale, greater(floats(mask, 1, 1, n, len), scalar(0.5f)))
     val out = Qsa.attention(q, k, v, ints(blocks, 1, n, topk), ints(ends, 1, n), scale, ratio, headsPerGroup = g)
-    out.eval(); ref.eval()
+    // the same keys and values in buffers with room past them, anything in it: the same bits
+    def roomy(a: Arr) = concatenate(Seq(a, noise(1, kvHeads, 77, d)), 2)
+    val out2 = Qsa.attention(q, roomy(k), roomy(v), ints(blocks, 1, n, topk), ints(ends, 1, n), scale, ratio,
+      headsPerGroup = g, length = len)
+    out.eval(); ref.eval(); out2.eval()
+    assert(out.toFloats.sameElements(out2.toFloats), s"len $len n $n g $g: another answer with room past the keys")
     val a = out.toFloats
     val b = ref.toFloats
     assertEquals(a.length, b.length)

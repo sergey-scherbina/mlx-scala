@@ -31,6 +31,7 @@ object Qsa:
     threadgroup U sum_exp_scores[G * BN];
 
     int key_length = int(k_size[0]);
+    int key_room = int(k_size[1]);  // positions a head's keys lie apart: the buffer may have room past them
     int query_idx = int(row_idx % Q_LEN);
     int group_row = int(row_idx / Q_LEN);
     int groups = NUM_Q_HEADS / G;
@@ -75,11 +76,11 @@ object Qsa:
         bool valid = block_idx >= 0 && key_pos < key_length && key_pos < query_end;
         if (valid) {
             const device T* kptr =
-                keys + (((batch_idx * NUM_KV_HEADS + kv_head_idx) * key_length +
+                keys + (((batch_idx * NUM_KV_HEADS + kv_head_idx) * key_room +
                          key_pos) * D_SIZE) +
                 int(simd_lid) * qk_per_thread;
             const device T* vptr =
-                values + (((batch_idx * NUM_KV_HEADS + kv_head_idx) * key_length +
+                values + (((batch_idx * NUM_KV_HEADS + kv_head_idx) * key_room +
                            key_pos) * D_SIZE) +
                 int(simd_lid) * v_per_thread;
             for (int g = 0; g < G; ++g) {
@@ -115,11 +116,11 @@ object Qsa:
     for (int tail_pos = tail_start + int(simd_gid); tail_pos < tail_end;
          tail_pos += BN) {
         const device T* kptr =
-            keys + (((batch_idx * NUM_KV_HEADS + kv_head_idx) * key_length +
+            keys + (((batch_idx * NUM_KV_HEADS + kv_head_idx) * key_room +
                      tail_pos) * D_SIZE) +
             int(simd_lid) * qk_per_thread;
         const device T* vptr =
-            values + (((batch_idx * NUM_KV_HEADS + kv_head_idx) * key_length +
+            values + (((batch_idx * NUM_KV_HEADS + kv_head_idx) * key_room +
                        tail_pos) * D_SIZE) +
             int(simd_lid) * v_per_thread;
         for (int g = 0; g < G; ++g) {
@@ -182,17 +183,19 @@ object Qsa:
   /** THE ATTENTION of qs [1, heads, n, d] over keys and values [1, kvHeads, len, d]: each query only over the tokens
    * of the blocks in blocks [1, n, topk] (a block of `blockSize` tokens; -1 skips it) and the incomplete block before
    * its end ends [1, n] (exclusive, causal). What `sparseGather` computes, in one kernel; `headsPerGroup` heads of one
-   * KV head share a threadgroup (a divisor of both heads and heads/kvHeads) */
+   * KV head share a threadgroup (a divisor of both heads and heads/kvHeads). `length`: the positions held, when keys
+   * and values have room past them (`LongKv.buffers`) */
   def attention(qs: Arr, keys: Arr, values: Arr, blocks: Arr, ends: Arr, scale: Float, blockSize: Int,
-      headsPerGroup: Int = 1)(using s: Scope): Arr =
+      headsPerGroup: Int = 1, length: Int = -1)(using s: Scope): Arr =
     val heads = qs.dim(1); val n = qs.dim(2); val d = qs.dim(3)
-    val kvHeads = keys.dim(1); val len = keys.dim(2)
+    val kvHeads = keys.dim(1); val room = keys.dim(2)
+    val len = if length < 0 then room else length
     val topk = blocks.dim(2)
     val g = headsPerGroup
     require(heads % g == 0 && (heads / kvHeads) % g == 0, s"$g heads a group of $heads heads and $kvHeads kv heads")
     val t = qs.dtype
     kernel(Seq(contiguous(qs), contiguous(keys), contiguous(values), contiguous(blocks), contiguous(ends),
-        floats(Array(scale), 1), ints(Array(len), 1), ints(Array(n), 1)),
+        floats(Array(scale), 1), ints(Array(len, room), 2), ints(Array(n), 1)),
       Seq(Seq(1, heads, n, d)), Seq(t), (1024, (heads / g) * n, 1), (1024, 1, 1),
       Seq("T" -> t, "D_SIZE" -> d, "NUM_Q_HEADS" -> heads, "NUM_KV_HEADS" -> kvHeads,
         "GQA_FACTOR" -> (heads / kvHeads), "BLOCK_SIZE" -> blockSize, "TOPK_BLOCKS" -> topk,

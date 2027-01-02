@@ -1202,8 +1202,9 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
 
   /** the sparse attention as ONE fused kernel (Qsa.scala): the same selection as `sparseGather` (each query's topk
     * blocks and its incomplete last block), with no gathered keys and no n x len mask */
-  private def sparseKernel(l: Layer, x: Arr, idx: IndexState, offset: Int, qs: Arr, keys: Arr, values: Arr,
-      scale: Float)(using Scope): Arr =
+  private def sparseKernel(l: Layer, x: Arr, idx: IndexState, offset: Int, qs: Arr, cache: LongKv, scale: Float)
+      (using Scope): Arr =
+    val (keys, values, filled) = cache.buffers
     val n = x.dim(1)
     val len = offset + n
     val ratio = indexerCompress
@@ -1221,7 +1222,7 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
     // the largest group up to qsaHeads that divides both the heads and the KV head's share
     val share = qs.dim(1) / keys.dim(1)
     val group = (1 to math.min(Qwen4.qsaHeads, share)).filter(g => share % g == 0 && qs.dim(1) % g == 0).max
-    Qsa.attention(qs, keys, values, blocks, ends, scale, ratio, headsPerGroup = group)
+    Qsa.attention(qs, keys, values, blocks, ends, scale, ratio, headsPerGroup = group, length = filled)
 
   /** a full-attention layer on x [1, n, H]: queries with an output gate (the projection's second half), q and k normed
    * per head, partial RoPE, attention over the cache — causal while the context's complete blocks are within the
@@ -1254,8 +1255,7 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
         stage("sdpa")(Mlx.attention(qs, kSel, vSel, scale, causal = false))
       // a prompt's chunk only: a decode's few positions pick theirs, and need not join the whole history to its tail
       else if Qwen4.qsaKernel && n > LongKv.few && offset >= indexerBudget then
-        val (keys, values) = cache.all
-        stage("qsa")(sparseKernel(l, x, idx, offset, qs, keys, values, scale))
+        stage("qsa")(sparseKernel(l, x, idx, offset, qs, cache, scale))
       else if Qwen4.gatherPrefill && offset >= indexerBudget then
         stage("sparse")(sparseGather(l, x, idx, offset, qs, cache, scale))
       else
