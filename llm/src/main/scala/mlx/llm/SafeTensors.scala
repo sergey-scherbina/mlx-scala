@@ -20,7 +20,7 @@ import mlx.*
  * no disk spent), else as a COPY written once under MLX_SCALA_ALIGNED, else ~/.cache/mlx-scala/aligned.
  * A tensor may also sit off INSIDE the data: one BF16 number among the U32 puts all after it 2 bytes off (Qwen4's
  * fourth file: 336 tensors, 3.5 GB copied into memory of the process's own). The tensors of such a file are put in
- * another order, those of the widest type first: every one aligned, and no gap between them (the format forbids gaps) */
+ * another order, those of the widest type first: every one aligned, and no gap between them (the format has none) */
 object SafeTensors:
   /** mapped unless MLX_SCALA_MMAP=0: the file's pages are shared by every process that loads the same model */
   def mappedByDefault: Boolean = !sys.env.get("MLX_SCALA_MMAP").contains("0")
