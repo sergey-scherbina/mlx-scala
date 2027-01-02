@@ -262,7 +262,8 @@ object Qwen4:
   /** with `fusedProj`, a linear layer's step of at most 16 positions in four kernels (`DecodeKernels.prep`, the delta
    * rule, `gated`, the output), not ~35 (MLX_SCALA_DELTA=0: MLX's operations) */
   @volatile var fusedDelta = !sys.env.get("MLX_SCALA_DELTA").contains("0")
-  /** `fusedDelta` in a batch's round too, each row's own part in its kernels (MLX_SCALA_ROWS=0: MLX's operations) */
+  /** `fusedDelta` in a batch's round too, each row's own part in its kernels (MLX_SCALA_ROWS=0: MLX's operations).
+   * Live by turns (2027-01-01): two answers 97 -> 101 tok/s, four 133 -> 137 */
   @volatile var fusedRows = !sys.env.get("MLX_SCALA_ROWS").contains("0")
   /** the longest pass `fusedDelta` and `fusedMoeEnd` take (MLX_SCALA_FUSED_MOST; 16: a decode's passes alone, a
    * prompt's chunk by MLX's operations) */
