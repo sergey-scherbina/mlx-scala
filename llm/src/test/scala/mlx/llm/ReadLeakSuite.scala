@@ -4,7 +4,7 @@ import mlx.*
 import mlx.Mlx.*
 
 /** READING A PROMPT KEEPS NOTHING BUT THE STATE: on a model of no weights whose outputs are wide (40 KB a token), MLX's
- * active memory is the same after every chunk, with the draft layer fed and without it */
+ * active memory does not grow from chunk to chunk, with the draft layer fed and without it */
 class ReadLeakSuite extends munit.FunSuite:
   private val width = 10240
   private final class Count extends Model.State:
@@ -31,10 +31,14 @@ class ReadLeakSuite extends munit.FunSuite:
 
   for draftLayer <- Seq(false, true) do
     test(s"active memory does not grow with the prompt, draft layer: $draftLayer"):
-      val s = Session(Wide(draftLayer), Array.fill(4097)(1), 5, _ => false, null, Nil,
+      val chunks = 32
+      val s = Session(Wide(draftLayer), Array.fill(chunks * 512 + 1)(1), 5, _ => false, null, Nil,
         drafts = if draftLayer then 2 else 0)
       s.prefillStep(512): Unit
       val first = Mlx.activeMemory
-      val held = (2 to 7).map { _ => s.prefillStep(512): Unit; Mlx.activeMemory - first }
+      val held = (2 until chunks).map { _ => s.prefillStep(512): Unit; Mlx.activeMemory - first }
       s.close()
-      assertEquals(held.max >> 20, 0L, s"bytes more after each chunk: ${held.mkString(", ")}")
+      // the last pass's own arrays (five at most, 21 MB each) may be let go a moment after it ends: seen both ways.
+      // Kept to the end, one array a chunk, they would be 30
+      val one = 512L * width * 4
+      assert(held.max < 7 * one, s"bytes more after each chunk: ${held.mkString(", ")}")
