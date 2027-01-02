@@ -75,29 +75,36 @@ class PrefixPersistSuite extends munit.FunSuite:
     again.clear()
     model.close()
 
-/** a long prompt's checkpoints: the state kept every so many tokens (the latest alone), so a prompt cut off or sent
- * again continues from there */
+/** a long prompt cut off keeps its state where it was, so sent again it continues from there */
 class CheckpointSuite extends munit.FunSuite:
   override val munitTimeout = scala.concurrent.duration.Duration(10, "min")
   private def msg(role: String, text: String) = Json.obj("role" -> Json.Str(role), "content" -> Json.Str(text))
 
-  test("a prompt cut off after its checkpoint is continued from it, the same answer"):
-    val repo = "mlx-community/Qwen3-4B-4bit"
+  // the smallest is run beside a working gateway; Qwen3.5's state has recurrent layers, as Qwen4's: no cutting back
+  for repo <- Seq("Qwen3-0.6B-4bit", "Qwen3.5-0.8B-MLX-4bit", "Qwen3-4B-4bit").map("mlx-community/" + _) do
+   test(s"$repo: a prompt cut off is continued from where it was, the same answer; nothing is kept as it is read"):
     val dir = Models.snapshot(repo)
     assume(dir.isDefined, s"$repo is not in the HuggingFace cache")
     val chat = Chat.load(dir.get)
     val model = Model.load(dir.get)
     val prompt = chat.prompt(Seq(msg("system", "You are a terse assistant. " * 400), msg("user", "Capital of Japan?")),
       Nil, Map("enable_thinking" -> false))
-    val saved = Session.checkpointEvery
-    Session.checkpointEvery = 512
+    val saved = Session.cutLeast
+    Session.cutLeast = 512
     try
       val cache = PrefixCache()
-      // the first session is cut off 1000 tokens in (a client gone): only checkpoints were kept
+      // cut off too early: not worth keeping
+      val early = Session(model, prompt, 8, chat.stops, cache, Nil)
+      early.prefillStep(256): Unit
+      early.close()
+      assertEquals(cache.size, 0)
+      // cut off 1000 tokens in (a client gone)
       val cut = Session(model, prompt, 8, chat.stops, cache, Nil)
       while cut.prefillAt < 1000 && cut.prefillStep(256) do ()
+      assertEquals(cache.size, 0, "nothing kept while it is read")
       cut.close()
-      assertEquals(cache.size, 1, "the latest checkpoint alone")
+      cut.close()
+      assertEquals(cache.size, 1, "its state once")
       val whole = PrefixCache()
       def answer(c: PrefixCache) =
         val s = Session(model, prompt, 8, chat.stops, c, Nil)
@@ -106,13 +113,13 @@ class CheckpointSuite extends munit.FunSuite:
         s.close()
         (out, t)
       val (a, ta) = answer(cache)
-      assert(ta.cachedTokens >= 512, s"${ta.cachedTokens} cached: resumed from the checkpoint")
+      assertEquals(ta.cachedTokens, 1024, "resumed from where it was cut")
       val (b, tb) = answer(whole)
       assertEquals(tb.cachedTokens, 0)
       assertEquals(a, b)
       cache.clear(); whole.clear()
     finally
-      Session.checkpointEvery = saved
+      Session.cutLeast = saved
       model.close()
 
 /** two gateways may share a prefix directory: a file the other one evicted is a miss, not a crash (found 2026-12-09 as a

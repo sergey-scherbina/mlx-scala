@@ -111,5 +111,7 @@ final class LongKv(kvHeads: Int, headDim: Int, snapBits: Int = 0) extends Model.
 object LongKv:
   /** the tail's most positions: what a step copies at most, and how often the history is made anew */
   val tailMost = 1024
-  /** a pass of more positions than this is a prompt's: joined to the history at once */
-  val few = 8
+  /** a pass of more positions than this is a prompt's: joined to the history at once. Over what guessing makes: the
+   * last token and `Session.lookupMax` guesses are 9, and with 8 here every such pass copied the whole context (1.4 GB
+   * at 70k tokens of Qwen4), again when a guess was wrong */
+  val few = 16

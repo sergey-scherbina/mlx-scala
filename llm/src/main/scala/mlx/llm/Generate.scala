@@ -197,16 +197,20 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
   // THE PROMPT'S PLACE while it is fed (-1: not begun), and the marks ahead of it
   private var at = -1
   private var points: Seq[Int] = Nil
-  private var checkpoint: Array[Int] | Null = null
   // chunks fed since the cache was last looked at: another session may have computed a longer prefix by now
   private var chunksFed = 0
 
-  /** where the prompt ahead of `from` is checkpointed: every `Session.checkpointEvery` tokens (a prompt of
-   * 100k tokens cut off at 80k — a client gone, a memory reload — continues from its latest place, not from 0) */
-  private def checkpoints(from: Int): Seq[Int] =
-    val every = Session.checkpointEvery
-    if cache == null || every <= 0 then Nil
-    else Iterator.iterate((from / every + 1) * every)(_ + every).takeWhile(_ < prompt.length - 1).toSeq
+  // a pass of the prompt begun and not ended: the state is between two places
+  private var feeding = false
+  private var closed = false
+  /** A PROMPT CUT OFF (a client gone, a memory reload) keeps its state as it goes, once: sent again, it continues from
+   * there, not from 0. Not every so many tokens while it is read: of 130k tokens of Qwen4 that copy is 1.9 GB, held
+   * when the weights most need the memory, and every copy but the last was made for nothing */
+  private def keepCut(): Unit =
+    if !started && !feeding && cache != null && state != null && Session.cutLeast > 0 &&
+        at - lastKept >= Session.cutLeast && at < prompt.length then
+      try cache.nn.add(keyed.take(at), state.nn.snapshot())
+      catch case e: RuntimeException => System.err.println(s"a prompt cut off at $at not kept ($e)")
 
   /** A SHORT PROMPT'S SNAPSHOTS cost more than they save: each is a pass of its own (a prompt of 180 tokens took
    * three: to the last message, to the last token, that token) and tens of MB. With `worth` > 0, a prompt under
@@ -217,7 +221,7 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
   private def short: Boolean = worth > 0 && prompt.length < Session.shortPrompt
   private var lastKept = 0
   private def pointsFrom(from: Int): Seq[Int] =
-    val all = (marks.filter(m => m > from && m < prompt.length) ++ checkpoints(from)).distinct.sorted
+    val all = marks.filter(m => m > from && m < prompt.length).distinct.sorted
     if !short then all
     else
       var kept = from
@@ -287,6 +291,7 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
         at = prompt.length - 1
       else if prompt.length - at > 1 then
         val m = math.min(math.min(math.max(1, chunk), prompt.length - at - 1), next - at)
+        feeding = true
         model.foresee(prompt, at + m, math.min(prompt.length - 1, at + m + math.max(1, chunk)))
         if !drafting then Scope(carry)(model.logits(Mlx.ints(prompt.slice(at, at + m), 1, m), state.nn).eval())
         else Scope(carry) {
@@ -295,17 +300,13 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
           model.draft(h, Mlx.ints(prompt.slice(at + 1, at + m + 1), 1, m), draftState.nn).eval()
         }
         at += m
+        feeding = false
         chunksFed += 1
         if shareEnd && cache != null && prompt.length - at == 1 && at != next then
           cache.nn.add(keyed.take(at), state.nn.snapshot())
         if at == next && cache != null then
           lastKept = at
-          val mark = marks.contains(at)
           cache.nn.add(keyed.take(at), state.nn.snapshot(), durable = marks.headOption.contains(at))
-          // a CHECKPOINT (not a mark) replaces the one before it: a long prompt keeps its latest place, not each
-          if !mark then
-            if checkpoint != null then cache.nn.remove(checkpoint.nn)
-            checkpoint = keyed.take(at)
       measure()
       prompt.length - at > 1
 
@@ -718,6 +719,7 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
       workNanos)
   def close(): Unit =
     if endAt == 0 then endAt = System.nanoTime()
+    if !closed then { closed = true; keepCut() }
     finished = true
     if batch != null then batch.nn.leave(this)
     carry.close()
@@ -744,8 +746,9 @@ object Session:
   val shortPrompt = 2048
   /** a prompt's tokens a pass */
   val chunk = 2048
-  /** a long prompt's state kept every this many tokens (MLX_SCALA_CHECKPOINT; 0: never) */
-  @volatile var checkpointEvery: Int = sys.env.get("MLX_SCALA_CHECKPOINT").flatMap(_.toIntOption).getOrElse(16384)
+  /** a prompt cut off this many tokens or more past its last kept place keeps its state (MLX_SCALA_CHECKPOINT; 0:
+   * never) */
+  @volatile var cutLeast: Int = sys.env.get("MLX_SCALA_CHECKPOINT").flatMap(_.toIntOption).getOrElse(4096)
 
 object Generate:
   /** every token to `emit`, the stop token too; what it measured */

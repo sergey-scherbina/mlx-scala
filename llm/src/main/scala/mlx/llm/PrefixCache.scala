@@ -167,7 +167,7 @@ final class PrefixCache(var budget: Long = 4L << 30, val store: PrefixStore | Nu
       entries.toVector.foreach(e => store.nn.save(e.tokens, e.snapshot))
       store.nn.size - before
 
-  /** the snapshot of exactly these tokens dropped (a checkpoint the next one replaces) */
+  /** the snapshot of exactly these tokens dropped */
   def remove(tokens: Array[Int]): Unit =
     entries.indexWhere(e => e.tokens.sameElements(tokens)) match
       case -1 =>
