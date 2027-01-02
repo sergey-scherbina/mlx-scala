@@ -259,6 +259,9 @@ object Qwen4:
   /** projections of one input as one product (their weights side by side, a copy): a linear layer's four, an
    * attention's four, the shared expert's three (MLX_SCALA_PROJ=0: each its own) */
   @volatile var fusedProj = !sys.env.get("MLX_SCALA_PROJ").contains("0")
+  /** the copies `fusedProj` and `fusedLow` make (1.3 GB) let go while a prompt is read at this depth or deeper, the
+   * room its context's (`SideBySide`; MLX_SCALA_COPIES_DEEP; 0: always held) */
+  @volatile var copiesDeep: Int = sys.env.get("MLX_SCALA_COPIES_DEEP").flatMap(_.toIntOption).getOrElse(49152)
   /** with `fusedProj`, a linear layer's step of at most 16 positions in four kernels (`DecodeKernels.prep`, the delta
    * rule, `gated`, the output), not ~35 (MLX_SCALA_DELTA=0: MLX's operations) */
   @volatile var fusedDelta = !sys.env.get("MLX_SCALA_DELTA").contains("0")
@@ -658,19 +661,18 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
   private def lin(prefix: String): QLinear =
     val (gs, b) = quantized.getOrElse(prefix, (groupSize, bits))
     QLinear(w(s"$prefix.weight"), w(s"$prefix.scales"), w(s"$prefix.biases"), gs, b)
-  /** projections of one input as one (outputs side by side), when quantized alike; in the model's scope */
-  private def sideBySide(names: String*): QLinear | Null =
+  /** the copies side by side, let go in a long read (`Qwen4.copiesDeep`) */
+  private[llm] val copies = SideBySide(own, () => Qwen4.copiesDeep)
+  /** projections of one input as one (outputs side by side), when quantized alike */
+  private def sideBySide(names: String*): copies.Copy | Null =
     val qa = quantized.getOrElse(names.head, (groupSize, bits))
     if names.exists(n => quantized.getOrElse(n, (groupSize, bits)) != qa) then null
-    else
-      // made in the model's own scope (a scope of their own would free them when it closes)
-      def cat(s: String) = concatenate(names.map(n => w(s"$n.$s")), 0)(using own).eval()
-      QLinear(cat("weight"), cat("scales"), cat("biases"), qa._1, qa._2)
+    else copies.Copy(names.map(lin), names.map(n => (w(s"$n.weight"), w(s"$n.scales"), w(s"$n.biases"))), qa._1, qa._2)
 
   /** A JOINED PROJECTION (`Qwen4.fusedProj`): several of one input as one product, its output cut back into theirs */
   private final class Joined(names: Seq[String]):
     private val parts = names.map(lin)
-    private lazy val one: QLinear | Null = sideBySide(names*)
+    private lazy val one: copies.Copy | Null = sideBySide(names*)
     private val ends = parts.map(_.outDim).scanLeft(0)(_ + _)
     /** each projection of x [1, n, H], joined when on and not differentiated */
     def apply(x: Arr)(using Scope): Seq[Arr] = run(x)._1
@@ -724,7 +726,7 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
     private val up = lin(s"$prefix.input_mix_weight_up")
     private val inject: QLinear | Null = if combine then lin(s"$prefix.block_inject_weight") else null
     // the low-rank projection and the injection side by side (`Qwen4.fusedLow`)
-    private lazy val both: QLinear | Null =
+    private lazy val both: copies.Copy | Null =
       if inject == null then null
       else sideBySide(s"$prefix.input_mix_weight_down", s"$prefix.block_inject_weight")
     private def lowrank: Int = down.outDim
@@ -1413,6 +1415,7 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
     else
       val sts = states.map(_.asInstanceOf[Qwen4State])
       val toks = ids.toInts
+      copies.pass(1, sts.iterator.map(_.offset).max)
       var x = Scope(s)(embedStreams(ints(toks, 1, toks.length)))
       for i <- 0 until layers do
         val prev = x
@@ -1626,6 +1629,7 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
     var h: Arr | Null = null
     for part <- ids.grouped(Qwen4.chunk) do
       val at = states.offset
+      copies.pass(part.length, at)
       var x = Scope(s)(embedStreams(ints(part, 1, part.length), at, states.places))
       if !states.places.isEmpty then states.places.readPast(at + part.length, states.pictures)
       for i <- 0 until layers do
