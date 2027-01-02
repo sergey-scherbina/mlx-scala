@@ -7,7 +7,8 @@ import mlx.Mlx.*
  * encode in a decode step). Qwen4's are 1.3 GB beside the weights they are made of, which stay mapped. A LONG READ
  * needs that room for its context (on a 36 GB Mac macOS drops the weights' pages at ~100k tokens, and they are read
  * from the disk again and again), so a prompt's pass at `deep` positions or more lets them all go; they are made again,
- * each at its next use, by a pass less deep once no deep one was seen for `quiet` nanoseconds. Away or held, a decode step's
+ * each at its next use, by a pass less deep once no deep one was seen for `quiet` nanoseconds. Away or held, a
+ * decode step's
  * products are the same numbers, a prompt's chunk's but for the last bit of a few in ten thousand. Used on the MLX
  * thread alone */
 private[llm] final class SideBySide(own: Scope, deep: () => Int, clock: () => Long = () => System.nanoTime,
