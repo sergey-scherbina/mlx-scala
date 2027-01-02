@@ -103,6 +103,9 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
   var textRounds = 0
 
   private def step(input: Arr): Arr = Scope(carry)(choose(masked(model.logits(input, state.nn))))
+  /** a pass run for the state alone: its output freed at once. (Given to `carry` it would stay until the session ends:
+   * the draft layer's, 20 KB a token of Qwen4, was 1.6 GB after 80,000 tokens read) */
+  private def fedOnly(pass: Scope ?=> Arr): Unit = Scope(carry) { pass.eval(); () }
 
   /** this session's next token from its logits [1, 1, V]: its sampling, its penalties (counted on the GPU) */
   private def choose(logits: Arr)(using Scope): Arr =
@@ -293,11 +296,11 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
         val m = math.min(math.min(math.max(1, chunk), prompt.length - at - 1), next - at)
         feeding = true
         model.foresee(prompt, at + m, math.min(prompt.length - 1, at + m + math.max(1, chunk)))
-        if !drafting then Scope(carry)(model.logits(Mlx.ints(prompt.slice(at, at + m), 1, m), state.nn).eval())
-        else Scope(carry) {
+        if !drafting then fedOnly(model.logits(Mlx.ints(prompt.slice(at, at + m), 1, m), state.nn))
+        else fedOnly {
           // the draft layer fed too: each position's hidden state and the token after it
           val h = model.hiddenStates(Mlx.ints(prompt.slice(at, at + m), 1, m), state.nn, all = true)
-          model.draft(h, Mlx.ints(prompt.slice(at + 1, at + m + 1), 1, m), draftState.nn).eval()
+          model.draft(h, Mlx.ints(prompt.slice(at + 1, at + m + 1), 1, m), draftState.nn)
         }
         at += m
         feeding = false
@@ -322,8 +325,8 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
       else
         // the draft layer fed too: each position's hidden state and the token after it, but the last's (pending)
         val d = h.dim(2)
-        Scope(carry)(model.draft(slice(h, Seq(0, 0, 0), Seq(1, n - 1, d)),
-          Mlx.ints(prompt.drop(at + 1), 1, n - 1), draftState.nn).eval())
+        fedOnly(model.draft(slice(h, Seq(0, 0, 0), Seq(1, n - 1, d)),
+          Mlx.ints(prompt.drop(at + 1), 1, n - 1), draftState.nn))
         pendingH = Scope(carry)(contiguous(slice(h, Seq(0, n - 1, 0), Seq(1, n, d))).eval())
         carry.release(h)
       y = Scope(carry)(sampling.pick(model.head(pendingH.nn)))
@@ -455,7 +458,7 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
           if y != null then y.nn.eval()
           keepNow()
         else if fed.length == made - 1 then
-          Scope(carry)(model.logits(ints(Array(token), 1, 1), state.nn).eval())
+          fedOnly(model.logits(ints(Array(token), 1, 1), state.nn))
           fed += token
           keepNow()
       close()
@@ -505,7 +508,7 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
     var a = 0
     while a < tries && in(a + 1) == picks(a) do a += 1
     if a < tries && !st.rewind(at, a + 1) then
-      Scope(carry)(model.logits(ints(in.take(a + 1), 1, a + 1), st).eval())
+      fedOnly(model.logits(ints(in.take(a + 1), 1, a + 1), st))
     at.close()
     passes += 1
     guessed += tries
@@ -563,7 +566,7 @@ final class Session(model: Model, prompt: Array[Int], maxTokens: Int, stops: Int
     guessed += guess.length
     taken += a
     if a < guess.length && !st.rewind(at, a + 1) then
-      Scope(carry)(model.logits(ints(input.take(a + 1), 1, a + 1), st).eval())
+      fedOnly(model.logits(ints(input.take(a + 1), 1, a + 1), st))
     at.close()
     guessing = if a == guess.length then math.min(guesses, guessing + 1) else math.max(1, a)
     if a == 0 then
