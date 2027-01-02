@@ -17,7 +17,10 @@ import mlx.*
  * mlx-community's files they sit off by the header's length, and MLX copies a tensor it cannot use where it is. Such
  * a file is ALIGNED — the same file, its header padded with spaces (as the format allows): IN PLACE (MLX_SCALA_ALIGN=
  * in-place: written beside it, then moved over it — HuggingFace's blob itself, readable as before by any reader,
- * no disk spent), else as a COPY written once under MLX_SCALA_ALIGNED, else ~/.cache/mlx-scala/aligned */
+ * no disk spent), else as a COPY written once under MLX_SCALA_ALIGNED, else ~/.cache/mlx-scala/aligned.
+ * A tensor may also sit off INSIDE the data: one BF16 number among the U32 puts all after it 2 bytes off (Qwen4's
+ * fourth file: 336 tensors, 3.5 GB copied into memory of the process's own). The tensors of such a file are put in
+ * another order, those of the widest type first: every one aligned, and no gap between them (the format forbids gaps) */
 object SafeTensors:
   /** mapped unless MLX_SCALA_MMAP=0: the file's pages are shared by every process that loads the same model */
   def mappedByDefault: Boolean = !sys.env.get("MLX_SCALA_MMAP").contains("0")
@@ -48,10 +51,7 @@ object SafeTensors:
   /** the file aligned where it is (the file a link points to: HuggingFace's blob) — written beside it and moved
    * over it, so a reader sees the old file or the new one, whole — and it returned */
   def alignInPlace(path: Path): Path =
-    // padding the header helps only if the data does not start at a multiple of 64 yet (a tensor that sits odd inside the
-    // file stays odd: MLX copies that one)
-    val h = header(path)
-    if !h.aligned && h.base % 64 != 0 then
+    if !header(path).aligned then
       val real = path.toRealPath()
       System.err.println(s"[Info] $path: its tensors sit unaligned — aligned in place, once ($real)")
       realign(real, real)
@@ -105,27 +105,53 @@ object SafeTensors:
         realign(real, copy)
       copy
 
-  /** `src` to `dst`, the header padded with spaces so the data starts at a multiple of 64 */
+  /** `src` to `dst`: the header padded with spaces so the data starts at a multiple of 64, and the tensors, if that
+   * does not align them all, in the order of their types' sizes, the widest first */
   def realign(src: Path, dst: Path): Unit =
     val h = header(src)
-    val n = h.base - 8
-    val pad = ((-(h.base)) % 64 + 64) % 64
+    def range(t: Json): (Long, Long) =
+      val Vector(from, to) = t("data_offsets").list.map(_.long): @unchecked
+      (from, to)
+    def typeSize(t: Json) = size(dtype(t("dtype").string))
+    val padded = h.tensors.forall((_, t) => range(t)._1 % typeSize(t) == 0)
+    val tensors = if padded then h.tensors else h.tensors.sortBy((_, t) => (-typeSize(t), range(t)._1))
+    val text =
+      if padded then None
+      else
+        var at = 0L
+        val moved = tensors.map { (name, t) =>
+          val (from, to) = range(t)
+          val there = Json.arr(Json.num(at), Json.num(at + to - from))
+          at += to - from
+          name -> Json.obj(t.record.map((k, v) => k -> (if k == "data_offsets" then there else v))*)
+        }
+        Some(Json.obj((h.json.record.filter(_._1 == "__metadata__") ++ moved)*).render.getBytes(UTF_8))
+    val n = text.fold(h.base - 8)(_.length.toLong)
+    val pad = ((-(n + 8)) % 64 + 64) % 64
     val tmp = dst.resolveSibling(dst.getFileName.toString + ".aligning")
     val in = FileChannel.open(src, StandardOpenOption.READ)
     val out = FileChannel.open(tmp, StandardOpenOption.CREATE, StandardOpenOption.WRITE,
       StandardOpenOption.TRUNCATE_EXISTING)
     try
-      val head = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putLong(n + pad).flip()
-      out.write(head)
-      val text = ByteBuffer.allocate((n + pad).toInt)
-      text.limit(n.toInt)
-      while text.hasRemaining do in.read(text, 8 + text.position())
-      text.limit((n + pad).toInt)
-      while text.hasRemaining do text.put(' '.toByte)
-      out.write(text.flip())
-      var at = h.base
-      val end = in.size()
-      while at < end do at += in.transferTo(at, end - at, out)
+      def write(b: ByteBuffer): Unit = while b.hasRemaining do out.write(b): Unit
+      write(ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putLong(n + pad).flip())
+      val head = ByteBuffer.allocate((n + pad).toInt)
+      text match
+        case Some(t) => head.put(t)
+        case None =>
+          head.limit(n.toInt)
+          while head.hasRemaining do require(in.read(head, 8L + head.position()) > 0, s"$src: a short header")
+          head.limit((n + pad).toInt)
+      while head.hasRemaining do head.put(' '.toByte)
+      write(head.flip())
+      def copy(from: Long, until: Long): Unit =
+        var at = from
+        while at < until do
+          val m = in.transferTo(at, until - at, out)
+          require(m > 0, s"$src ends before its tensors do")
+          at += m
+      if padded then copy(h.base, in.size())
+      else tensors.foreach { (_, t) => val (from, to) = range(t); copy(h.base + from, h.base + to) }
     finally
       in.close()
       out.close()
