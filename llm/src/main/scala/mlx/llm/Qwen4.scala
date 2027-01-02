@@ -209,7 +209,7 @@ object Qwen4:
         case (l: LinearState.Snap, i) => l.tensors(i)
       } ++ ple.toVector.flatMap((i, p) => Option(p.window).map(w => s"$i.ple.window" -> w.nn)) ++
         index.toVector.flatMap((i, x) => Option(x.raw).map(r => s"$i.idx.raw" -> r.nn) ++
-          Option(x.blocks).map(b => s"$i.idx.blocks" -> b.nn))
+          Option(x.blockKeys).map(b => s"$i.idx.blocks" -> b.nn))
     def meta: Map[String, String] =
       snaps.zipWithIndex.collect { case (k: KvCache.Snap, i) => k.meta(i) }.flatten.toMap ++
         ple.map((i, p) => s"$i.ple.tokens" -> p.tokens.mkString(",")) ++
@@ -240,8 +240,8 @@ object Qwen4:
   /** a pass of guesses gone back into exactly (each position's state recorded); off: the kept tokens fed again */
   @volatile var exactRewind = true
   /** the longest pass whose kept states are started, not waited for (MLX_SCALA_AHEAD_MOST): a step and its guesses are
-   * 9 at most (`Session.lookupMax` and the last token), a short prompt tens or hundreds. Measured by turns on one load (2027-01-01): 512 against 8 gains nothing
-   * on prompts of 16 to 1100 tokens (-5..+2 %) */
+   * 9 at most (`Session.lookupMax` and the last token), a short prompt tens or hundreds. Measured by turns on one load
+   * (2027-01-01): 512 against 8 gains nothing on prompts of 16 to 1100 tokens (-5..+2 %) */
   @volatile var aheadMost: Int = sys.env.get("MLX_SCALA_AHEAD_MOST").flatMap(_.toIntOption).getOrElse(16)
   private[llm] def kept(a: Arr, n: Int): Arr = if ahead && n <= aheadMost then a.evalAsync() else a.eval()
   /** query heads of one KV head a Qsa threadgroup serves: K and V once for all of them (2 is the measured best) */
@@ -339,73 +339,119 @@ object PleState:
 
 /** a full-attention layer's INDEXER state: the raw index keys of every position [1, L, d], and the keys of the
  * complete blocks (mean of a block's raw keys, normed, rotated) [1, 1, B, d] — made when a context first needs them.
- * The raw keys lie as `LongKv`'s do: a history not written again and a short `late` tail, all a decode step makes anew */
+ * The raw keys lie as `LongKv`'s do: a history with room to spare, a prompt's chunk written in place, and a short
+ * `late` tail, all a decode step makes anew; the blocks' keys lie in such a buffer too. An array another holds (a
+ * snapshot's) is copied by the write, never written over: MLX writes in place only what no one else holds */
 final class IndexState:
   import Mlx.*
   val scope = new Scope
+  // [1, room, d], the first `used` positions held, the rest anything
   private var raw: Arr | Null = null
+  private var used = 0
   private var late: Arr | Null = null
-  var blocks: Arr | Null = null
-  var count = 0
+  // [1, 1, room, d], the first `count` blocks held
+  private var blocks: Arr | Null = null
+  private var made = 0
+  /** how many blocks' keys it holds */
+  def count: Int = made
   /** the sequence's pictures (its state's): the rotary positions of its tokens */
   var places: Places | Null = null
   private def held(a: Arr | Null): Int = if a == null then 0 else a.dim(1)
-  private def put(r: Arr | Null, l: Arr | Null): Unit =
-    val old = Seq(raw, late).filter(a => a != null && !(a eq r) && !(a eq l))
-    raw = r; late = l
-    old.foreach(a => scope.release(a.nn))
+  private def putRaw(a: Arr | Null, n: Int): Unit =
+    val old = raw
+    raw = a; used = n
+    if old != null && !(old eq a) then scope.release(old)
+  private def putLate(a: Arr | Null): Unit =
+    val old = late
+    late = a
+    if old != null then scope.release(old)
+  private def putBlocks(a: Arr | Null, n: Int): Unit =
+    val old = blocks
+    blocks = a; made = n
+    if old != null then scope.release(old)
+  /** `fresh` after the first `n` of `old` along `axis`: written into its room, or a new buffer with room made. `old`
+   * is let go here, before the write is computed (the write is then in its memory) */
+  private def after(old: Arr | Null, n: Int, fresh: Arr, axis: Int)(using Scope): Arr =
+    val until = n + fresh.dim(axis)
+    def shape(from: Arr, len: Int) = from.shape.toSeq.updated(axis, len)
+    if old == null then contiguous(fresh)
+    else if old.dim(axis) >= until then
+      val a = sliceUpdate(old, fresh, shape(fresh, n).zipWithIndex.map((x, i) => if i == axis then x else 0),
+        shape(fresh, until))
+      scope.release(old)
+      a
+    else
+      val before = if old.dim(axis) == n then old
+        else slice(old, old.shape.toSeq.map(_ => 0), shape(old, n))
+      val a = concatenate(Seq(before, fresh, zeros(shape(fresh, math.min(until, LongKv.room)), fresh.dtype)), axis)
+      scope.release(old)
+      a
   /** the positions whose raw keys it holds */
-  def length: Int = held(raw) + held(late)
+  def length: Int = used + held(late)
   /** the raw keys [1, n, d] of the next n positions */
   def add(fresh: Arr)(using Scope): Unit =
     val n = fresh.dim(1)
     val whole = n > LongKv.few || held(late) + n > LongKv.tailMost
-    val before = (if whole then Seq(raw, late) else Seq(late)).filter(_ != null).map(_.nn)
-    val a = Qwen4.kept(if before.isEmpty then fresh else concatenate(before :+ fresh, 1), n).moveTo(scope)
-    if whole then put(a, null) else put(raw, a)
+    val more = if late == null then fresh else concatenate(Seq(late.nn, fresh), 1)
+    if whole then
+      val until = used + more.dim(1)
+      val old = raw
+      raw = null
+      putRaw(Qwen4.kept(after(old, used, more, 1), n).moveTo(scope), until)
+      putLate(null)
+    else putLate(Qwen4.kept(more, n).moveTo(scope))
   /** the raw keys of the positions from..until */
   def rawOf(from: Int, until: Int)(using Scope): Arr =
-    val h = held(raw)
+    val h = used
     def cut(a: Arr, f: Int, u: Int) = slice(a, Seq(0, f, 0), Seq(1, u, a.dim(2)))
     if until <= h then cut(raw.nn, from, until)
     else if from >= h then cut(late.nn, from - h, until - h)
     else concatenate(Seq(cut(raw.nn, from, h), cut(late.nn, 0, until - h)), 1)
+  /** the keys [1, 1, m, d] of the next m complete blocks; `n`: the tokens of the pass they come with */
+  def addBlocks(fresh: Arr, n: Int)(using Scope): Unit =
+    val until = made + fresh.dim(2)
+    val old = blocks
+    blocks = null
+    putBlocks(Qwen4.kept(after(old, made, fresh, 2), n).moveTo(scope), until)
+  /** the keys of the blocks held [1, 1, count, d] */
+  def blockKeys(using Scope): Arr = IndexState.first(blocks.nn, made)
   def bytes: Long = Seq(raw, late, blocks).filter(_ != null).map(_.nn.nbytes).sum
   def snapshot(): IndexState.Snap =
     val sc = new Scope
     def keep(a: Arr | Null) = if a == null then null else a.nn.retain(sc)
-    IndexState.Snap(sc, keep(raw), keep(late), keep(blocks), count)
+    IndexState.Snap(sc, keep(raw), keep(late), keep(blocks), made, used)
   def restore(snap: IndexState.Snap): Unit =
     def keep(a: Arr | Null) = if a == null then null else a.nn.retain(scope)
-    put(keep(snap.history), keep(snap.late))
-    val b0 = blocks
-    blocks = keep(snap.blocks)
-    count = snap.count
-    if b0 != null then scope.release(b0.nn)
-  /** back to `len` positions: the raw keys past them dropped, and the blocks no longer complete (`ratio` tokens each) */
+    putRaw(keep(snap.history), snap.used)
+    putLate(keep(snap.late))
+    putBlocks(keep(snap.blocks), snap.count)
+  /** back to `len` positions: the raw keys past them dropped, and the blocks no longer complete (`ratio` tokens each).
+   * What lies past them in the buffers is written over */
   def truncate(len: Int, ratio: Int): Unit =
     given Scope = scope
-    val h = held(raw)
-    // computed with the next step, which adds to it
-    def cut(a: Arr, n: Int) = slice(a, Seq(0, 0, 0), Seq(1, n, a.dim(2)))
-    if len < h then put(if len == 0 then null else cut(raw.nn, len), null)
-    else if len == h then put(raw, null)
-    else if len < length then put(raw, cut(late.nn, len - h))
+    if len <= used then
+      putLate(null)
+      if len == 0 then putRaw(null, 0) else used = len
+    else if len < length then putLate(slice(late.nn, Seq(0, 0, 0), Seq(1, len - used, late.nn.dim(2))))
     val whole = len / ratio
-    if blocks != null && count > whole then
-      val old = blocks.nn
-      blocks = if whole == 0 then null else slice(old, Seq(0, 0, 0, 0), Seq(1, 1, whole, old.dim(3)))
-      scope.release(old)
-      count = whole
+    if made > whole then if whole == 0 then putBlocks(null, 0) else made = whole
   def close(): Unit = scope.close()
 
 object IndexState:
+  /** the first n of `a` [1, 1, room, d] */
+  private def first(a: Arr, n: Int)(using Scope): Arr =
+    if a.dim(2) == n then a else Mlx.slice(a, Seq(0, 0, 0, 0), Seq(1, 1, n, a.dim(3)))
+  /** the state as it was: its buffers, `held` the raw keys and `count` the blocks they hold (none given: all) */
   final class Snap(private[llm] val scope: Scope, private[llm] val history: Arr | Null, private[llm] val late: Arr | Null,
-      private[llm] val blocks: Arr | Null, val count: Int):
+      private[llm] val blocks: Arr | Null, val count: Int, held: Int = -1):
+    private[llm] val used: Int = if held >= 0 then held else if history == null then 0 else history.dim(1)
     /** the raw keys in one array, as the files keep them */
     private[llm] def raw(using Scope): Arr | Null =
-      if late == null then history else if history == null then late
-      else Mlx.concatenate(Seq(history.nn, late.nn), 1)
+      val h = if history == null || history.dim(1) == used then history
+        else Mlx.slice(history, Seq(0, 0, 0), Seq(1, used, history.dim(2)))
+      if late == null then h else if h == null then late else Mlx.concatenate(Seq(h.nn, late.nn), 1)
+    /** the blocks' keys without the room past them, as the files keep them */
+    private[llm] def blockKeys(using Scope): Arr | Null = if blocks == null then null else first(blocks.nn, count)
     val bytes: Long = Seq(history, late, blocks).filter(_ != null).map(_.nn.shape.product * 2L).sum
     def close(): Unit = scope.close()
 
@@ -1098,14 +1144,10 @@ final class Qwen4 private[llm] (val config: Qwen4Config, weights: Map[String, Ar
         if pl == null || pl.isEmpty then rope(normed, ropeDims, false, ropeTheta, ratio.toFloat, from)
         else Places.rope(normed, Array.concat((from until complete).map(b => pl.positions(b * ratio, 1))*), ropeDims,
           ropeTheta, ropeSelector)
-      val blocks0 = idx.blocks
-      idx.blocks = Qwen4.kept(if blocks0 == null then fresh else concatenate(Seq(blocks0.nn, fresh), 2), n)
-        .moveTo(idx.scope)
-      if blocks0 != null then idx.scope.release(blocks0.nn)
-      idx.count = complete
+      idx.addBlocks(fresh, n)
     val query = roped(transpose(headNorm(slice(qk, Seq(0, 0, 0, 0), Seq(1, n, indexerHeads, d)), l.indexQNorm), 0, 2, 1,
       3), offset, idx.places)
-    val keys = transpose(astype(idx.blocks.nn, Dtype.Float32), 0, 1, 3, 2) // [1, 1, d, B]
+    val keys = transpose(astype(idx.blockKeys, Dtype.Float32), 0, 1, 3, 2) // [1, 1, d, B]
     divide(sum(maximum(matmul(astype(query, Dtype.Float32), keys), scalar(0f)), 1), scalar(math.sqrt(d).toFloat))
 
   /** ONE QUERY's (a decode step's) selected positions: the tokens of the `topk` best blocks and of the incomplete

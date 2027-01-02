@@ -43,3 +43,26 @@ class IndexStateSuite extends munit.FunSuite:
         same(x, want)
       x.close()
   }
+
+  test("blocks: added, cut, written after a snapshot, which keeps its own") {
+    val rnd = new scala.util.Random(4)
+    val x = IndexState()
+    var want = Vector.empty[Float]
+    def keys(a: Arr)(using Scope) = contiguous(a).toFloats.toVector
+    def add(m: Int) = inside {
+      val fresh = Vector.fill(m)(rnd.nextInt(1000).toFloat)
+      x.addBlocks(floats(fresh.toArray, 1, 1, m, 1), if rnd.nextBoolean() then 1 else 100)
+      want ++= fresh
+    }
+    add(40)
+    for _ <- 0 until 200 do
+      val (snap, then0) = (x.snapshot(), want)
+      val to = want.length - rnd.nextInt(math.min(8, want.length))
+      x.truncate(to * 4, 4); want = want.take(to)
+      for _ <- 0 until 3 do add(1 + rnd.nextInt(60))
+      inside { assertEquals(keys(x.blockKeys), want); assertEquals(keys(snap.blockKeys.nn), then0) }
+      if rnd.nextInt(3) == 0 then { x.restore(snap); want = then0; add(5) }
+      inside { assertEquals(x.count, want.length); assertEquals(keys(snap.blockKeys.nn), then0) }
+      snap.close()
+    x.close()
+  }

@@ -26,9 +26,8 @@ class RewindSuite extends munit.FunSuite:
     given s: Scope = new Scope
     val x = IndexState()
     x.add(contiguous(floats(Array.tabulate(22)(_.toFloat), 1, 11, 2)))
-    x.blocks = contiguous(floats(Array.tabulate(4)(_.toFloat), 1, 1, 2, 2)).eval().moveTo(x.scope)
-    x.count = 2
+    x.addBlocks(floats(Array.tabulate(4)(_.toFloat), 1, 1, 2, 2), 1)
     x.truncate(7, 4)
-    assertEquals((contiguous(x.rawOf(0, x.length)).toFloats.toSeq, x.blocks.nn.toFloats.toSeq, x.count),
+    assertEquals((contiguous(x.rawOf(0, x.length)).toFloats.toSeq, contiguous(x.blockKeys).toFloats.toSeq, x.count),
       ((0 until 14).map(_.toFloat), Seq(0f, 1f), 1))
     x.close(); s.close()
